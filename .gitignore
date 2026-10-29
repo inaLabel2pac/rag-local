@@ -1,0 +1,97 @@
+# -----------------------------------------------------------------------------
+# Python: bytecode, test/lint caches, coverage and build artifacts
+# -----------------------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+build/
+dist/
+*.egg-info/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+env/
+ENV/
+
+# -----------------------------------------------------------------------------
+# Local RAG data: private documents, generated indexes and downloaded models
+# -----------------------------------------------------------------------------
+/docs/*
+!/docs/.gitkeep
+/index/
+/index_test/
+/models/
+
+# Keep docs_test/ trackable: it is intended only for synthetic test fixtures.
+
+# Locally generated quiz/document exports
+/exports/
+/quiz_exports/
+/Тест_*.docx
+
+# -----------------------------------------------------------------------------
+# Secrets and machine-specific configuration
+# -----------------------------------------------------------------------------
+.env
+.env.*
+!.env.example
+config.local.py
+config_local.py
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials.json
+secrets.json
+
+# Local tool/runtime state (may contain paths, sessions or credentials)
+/.aws/
+/.codex/
+/.agents/
+*.ses
+
+# -----------------------------------------------------------------------------
+# Runtime output and temporary files
+# -----------------------------------------------------------------------------
+logs/
+*.log
+!/docs_test/**/*.log
+*.pid
+*.sqlite
+*.sqlite3
+*.db
+*.tmp
+*.temp
+*.bak
+*.swp
+*.swo
+*~
+*.orig
+*.rej
+
+# Notebooks
+.ipynb_checkpoints/
+
+# -----------------------------------------------------------------------------
+# IDE and operating-system metadata
+# -----------------------------------------------------------------------------
+.idea/
+.vscode/
+.fleet/
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
