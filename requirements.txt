@@ -1,0 +1,7 @@
+# Основные зависимости. ML-модели обслуживаются локальной Ollama:
+pypdf
+python-docx
+openpyxl
+requests
+numpy
+fastembed

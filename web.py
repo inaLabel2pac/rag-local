@@ -1,0 +1,256 @@
+"""Локальный веб-интерфейс Document RAG: загрузка, индексация, чат и источники."""
+import base64
+import binascii
+import json
+import mimetypes
+import os
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import config
+from ingest import build_index
+from quiz_export import build_quiz_docx
+from rag import Searcher, ask
+
+SEARCHER = None
+STATE_LOCK = threading.RLock()
+LAST_ERROR = ""
+
+
+PAGE = r"""<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Локальный помощник по документам</title>
+<style>
+:root{--canvas:#d9dddb;--surface:#f4f5f2;--surface-2:#e8ebe7;--ink:#172127;--muted:#5d676b;--line:#9fa8a5;--line-dark:#6f7978;--navy:#18272e;--navy-2:#101b20;--olive:#56614d;--olive-dark:#404a39;--brass:#93886b;--danger:#873d38;--success:#3f6849}
+*{box-sizing:border-box}html{background:var(--canvas)}body{margin:0;background:var(--canvas);color:var(--ink);font:14px/1.52 Arial,"Segoe UI",sans-serif}
+.app{display:grid;grid-template-columns:304px minmax(0,1000px);min-height:100vh;margin:0 auto;max-width:1304px;border-left:1px solid #bcc2bf;border-right:1px solid #bcc2bf;background:var(--surface)}
+.side{position:sticky;top:0;height:100vh;overflow:auto;padding:20px 18px;background:var(--navy);color:#edf0ed;border-right:3px solid var(--brass)}
+.identity{display:grid;grid-template-columns:44px 1fr;gap:11px;align-items:center;padding:0 0 18px;border-bottom:1px solid #ffffff38}.mark{width:44px;height:44px;display:grid;place-items:center;border:1px solid var(--brass);color:#ded6bf;font:700 13px/1 Consolas,monospace;letter-spacing:2px}.kicker,.section-title,.eyebrow{font:700 10px/1.35 Consolas,"Courier New",monospace;letter-spacing:1.25px;text-transform:uppercase}.kicker{margin-bottom:4px;color:#b9bfbc}.brand{font-size:16px;font-weight:700;letter-spacing:.7px}.sub{margin-top:2px;color:#adb6b7;font-size:11px}.meta{color:var(--muted);font-size:12px}.side .meta{color:#afb8b9}.section-title{margin-bottom:10px;color:#d0c6a9}
+.main{min-width:0;padding:24px 28px 138px;background:var(--surface)}.card{margin-top:14px;padding:13px;border:1px solid #ffffff2e;background:#ffffff08}.card b{font-size:13px;letter-spacing:.1px}
+button,.upload{display:inline-block;padding:9px 13px;border:1px solid #727d6b;border-radius:0;background:var(--olive);color:#fff;font:700 12px/1.35 Arial,"Segoe UI",sans-serif;letter-spacing:.2px;text-align:center;cursor:pointer;box-shadow:none}button:hover,.upload:hover{background:#626e58}button:focus-visible,.upload:focus-visible,textarea:focus-visible,summary:focus-visible{outline:2px solid #a69b78;outline-offset:2px}button:disabled{opacity:.55;cursor:wait}.secondary{background:transparent;color:#e4e8e5;border-color:#68757a}.secondary:hover{background:#ffffff12}
+input[type=file]{display:none}.docs{display:grid;gap:0;margin-top:10px;border-top:1px solid #ffffff1c}.doc{display:flex;gap:8px;align-items:flex-start;padding:8px 3px;border-bottom:1px solid #ffffff1c;overflow-wrap:anywhere}.doc:hover{background:#ffffff08}.doc input{margin-top:3px;accent-color:#a99d7a}.empty{display:block;padding:9px 2px;color:#aeb7b8}
+.status{margin-top:14px;padding:10px 11px;border:1px solid #66786e;background:#1c352c;color:#cfe0d3;font:12px/1.45 Consolas,monospace}.status:before{content:"СОСТОЯНИЕ СИСТЕМЫ";display:block;margin-bottom:4px;color:#94a69b;font-size:9px;letter-spacing:1.1px}.status.bad{border-color:#875a55;background:#3b2625;color:#f0d5d2}.classification{margin-top:16px;padding-top:12px;border-top:1px solid #ffffff2c;color:#9ea8aa;font:9px/1.65 Consolas,monospace;letter-spacing:.9px}
+.hero{display:flex;justify-content:space-between;gap:24px;margin:0 0 20px;padding:0 0 19px;border-bottom:2px solid var(--navy)}.hero h1{margin:4px 0 6px;font-size:23px;line-height:1.25;letter-spacing:.1px}.hero p{max-width:680px;margin:0;color:#596468}.eyebrow{color:var(--olive-dark)}.mode{align-self:flex-start;white-space:nowrap;padding:6px 8px;border:1px solid var(--line-dark);background:transparent;color:#3f4c50;font:700 9px/1 Consolas,monospace;letter-spacing:1px}
+.chat{display:grid;gap:12px}.msg{width:100%;max-width:none;padding:14px 16px;border:1px solid var(--line);border-left-width:4px;border-radius:0;box-shadow:none;position:relative}.msg:before{display:block;margin:-14px -16px 12px;padding:7px 12px;border-bottom:1px solid #b8bfbc;background:#e3e6e2;color:#566064;font:700 9px/1 Consolas,monospace;letter-spacing:1.15px}.user{justify-self:stretch;border-left-color:var(--olive);background:#edf0eb;color:var(--ink)}.user:before{content:"ЗАПРОС ОПЕРАТОРА"}.assistant{justify-self:stretch;border-left-color:var(--navy);background:#f8f8f5}.assistant:before{content:"РЕЗУЛЬТАТ ОБРАБОТКИ"}.answer pre{padding:12px 13px;border:1px solid #35454c;border-left:4px solid var(--brass);border-radius:0;background:var(--navy-2);color:#edf0ee;overflow:auto;white-space:pre-wrap}.answer code{font:13px/1.55 Consolas,"Courier New",monospace}.answer strong{font-weight:700}
+.answer h2{margin:0 0 12px;padding-bottom:8px;border-bottom:1px solid var(--line);font-size:19px;line-height:1.3}.answer h3{margin:18px 0 8px;color:#344248;font-size:13px;line-height:1.35;letter-spacing:.45px;text-transform:uppercase}.direct-answer{margin-bottom:12px;padding:10px 12px;border-left:4px solid var(--olive);background:#e8ece6;font-size:15px;line-height:1.55}.answer-list{margin:7px 0 0;padding-left:22px}.answer-list li{padding:3px 0 5px}.answer-paragraph{margin:7px 0 11px}.cite{color:#4d5b46;font:700 11px/1 Consolas,monospace;white-space:nowrap}.evidence-table{width:100%;margin:8px 0 12px;border-collapse:collapse;font-size:13px}.evidence-table th{background:#dfe3de;text-align:left}.evidence-table th,.evidence-table td{padding:7px 9px;border:1px solid #aeb6b1;vertical-align:top}.warning-box,.missing-box{margin:8px 0;padding:9px 11px;border-left:4px solid}.warning-box{border-color:#8f7849;background:#f1eadb}.missing-box{border-color:#788486;background:#e9ecea;color:#4e595d}
+.quiz-head{display:flex;justify-content:space-between;gap:15px;align-items:flex-start;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--line)}.quiz-head h2{margin:0;padding:0;border:0}.quiz-count{padding:5px 8px;border:1px solid #aab2ad;background:#e2e6df;white-space:nowrap;font:700 9px/1 Consolas,monospace;letter-spacing:.5px}.quiz-instructions{margin-bottom:14px;color:#586367}.quiz-question{margin:10px 0;padding:12px 13px;border:1px solid #bcc3bf;border-left:4px solid var(--olive);background:#f1f3ef}.quiz-question.correct{border-left-color:var(--success);background:#eaf2eb}.quiz-question.wrong{border-left-color:var(--danger);background:#f5eae9}.quiz-question h3{margin:0 0 9px;color:var(--ink);font-size:14px;letter-spacing:0;text-transform:none}.quiz-option{display:flex;gap:9px;align-items:flex-start;margin:4px 0;padding:7px 9px;border:1px solid #c9ceca;background:#fafbf8;cursor:pointer}.quiz-option:hover{border-color:#7d8981}.quiz-option input{margin-top:3px;accent-color:var(--olive)}.quiz-option.is-correct{border-color:#5d7d64;background:#e1ece3;font-weight:700}.quiz-option.is-wrong{border-color:#9d625e;background:#f1dcda}.quiz-explanation{display:none;margin-top:9px;padding:9px 10px;border-left:3px solid var(--brass);background:#e5e9e4}.quiz-question.graded .quiz-explanation{display:block}.quiz-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:14px}.quiz-result{width:100%;font-size:14px;font-weight:700}.quiz-actions button{background:var(--navy);border-color:#35484f}.quiz-actions .export-button{border-color:#737e7c;background:transparent;color:#26363c}.quiz-actions .export-button:hover{background:#e2e6e2}
+.sources{margin-top:15px;padding-top:7px;border-top:1px solid var(--line)}.sources summary{display:flex;align-items:center;gap:8px;padding:5px 1px;list-style:none;color:#344248;font-size:10px;font-weight:700;letter-spacing:.75px;text-transform:uppercase;cursor:pointer;user-select:none}.sources summary::-webkit-details-marker{display:none}.sources summary:before{content:"▶";display:inline-block;color:var(--olive);font:9px/1 Consolas,monospace}.sources[open] summary:before{content:"▼"}.sources summary:hover{color:var(--olive-dark)}.sources-body{padding-top:2px}.source{margin:7px 0;padding:9px 10px;border:1px solid #bcc3bf;border-left:3px solid var(--olive);background:#e8ebe7}.source a{color:#25383f;font-weight:700;text-decoration:none}.source a:hover{text-decoration:underline}.excerpt{max-height:120px;margin-top:5px;color:#4a565a;white-space:pre-wrap;overflow:hidden}
+.composer{position:fixed;bottom:0;display:flex;gap:9px;width:min(1000px,calc(100vw - 304px));padding:14px 28px 17px;border-top:2px solid var(--navy);background:#eef0ed}.composer textarea{flex:1;min-height:52px;max-height:150px;padding:12px 13px;border:1px solid #7e8988;border-left:4px solid var(--olive);border-radius:0;background:#fff;color:var(--ink);font:14px/1.4 Arial,"Segoe UI",sans-serif;resize:none;box-shadow:none}.composer textarea:focus{outline:2px solid #87917b66;outline-offset:1px}.composer button{min-width:152px;background:var(--navy);border-color:#31444b}.composer button:hover{background:#24383f}.spinner{color:var(--muted)}
+@media(max-width:760px){.app{display:block;border:0}.side{position:static;height:auto;border-right:0;border-bottom:3px solid var(--brass)}.main{padding:18px 13px 132px}.composer{width:100%;padding:12px 13px 15px}.hero{display:block}.mode{display:inline-block;margin-top:12px}.msg{padding:13px}.msg:before{margin:-13px -13px 11px}.quiz-head{display:block}.quiz-count{display:inline-block;margin-top:7px}}
+</style></head><body>
+<div class="app"><aside class="side">
+  <div class="identity"><div class="mark">ДМ</div><div><div class="kicker">Локальный контур</div><div class="brand">РАБОТА С ДОКУМЕНТАМИ</div><div class="sub">Информационно-справочный модуль</div></div></div>
+  <div class="card"><div class="section-title">01 / Приём материалов</div><label class="upload" for="files">Добавить документы</label><input id="files" type="file" multiple accept=".pdf,.docx,.xlsx,.txt,.md,.csv,.json,.log,.rst,.html,.htm,.png,.jpg,.jpeg,.tif,.tiff,.bmp,.webp"><div id="uploadState" class="meta" style="margin-top:9px"></div></div>
+  <div class="card"><div class="section-title">02 / Область поиска</div><b>Материалы в работе</b><div class="meta">Снимите отметку, чтобы исключить документ из запроса.</div><div id="docs" class="docs"><span class="empty">Получение перечня…</span></div><button id="reindex" class="secondary" style="margin-top:12px;width:100%">Обновить индекс</button></div>
+  <div class="card"><div class="section-title">03 / Контроль знаний</div><div class="meta">Сформировать проверочный тест по отмеченным материалам.</div><button id="quizQuick" class="secondary" style="margin-top:10px;width:100%">Подготовить тест</button></div>
+  <div id="status" class="status">Проверка состояния…</div>
+  <div class="classification">ЛОКАЛЬНАЯ ОБРАБОТКА<br>ВНЕШНЯЯ ПЕРЕДАЧА ДАННЫХ ОТКЛЮЧЕНА</div>
+</aside><main class="main">
+  <div class="hero"><div><div class="eyebrow">Раздел 01 / Документальные запросы</div><h1>Поиск и проверка по документам</h1><p>Ответы, инструкции и контрольные задания формируются по материалам локального архива.</p></div><div class="mode">РАБОЧЕЕ МЕСТО 01</div></div>
+  <div id="chat" class="chat"><div class="msg assistant">Система готова. Выберите материалы в левой панели и введите запрос.</div></div>
+  <div class="composer"><textarea id="question" placeholder="Введите запрос или поручение по выбранным документам"></textarea><button id="send">Выполнить запрос</button></div>
+</main></div>
+<script>
+const $=s=>document.querySelector(s), chat=$('#chat'), history=[], quizStore={};let quizSeq=0;
+function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function inlineMD(s){return esc(s).replace(/\*\*(.+?)\*\*/g,'<strong>$1</strong>').replace(/\[(\d+)\]/g,'<span class="cite">[$1]</span>')}
+function fmt(text){const lines=String(text).split(/\r?\n/);let out='',list='';const close=()=>{if(list){out+=`</${list}>`;list=''}};for(let i=0;i<lines.length;){let line=lines[i],trim=line.trim();if(trim.startsWith('```')){close();const code=[];i++;while(i<lines.length&&!lines[i].trim().startsWith('```'))code.push(lines[i++]);if(i<lines.length)i++;out+=`<pre><code>${esc(code.join('\n'))}</code></pre>`;continue}if(trim.startsWith('|')&&i+1<lines.length&&/^-?[| :]+-/.test(lines[i+1].trim())){close();const row=s=>s.trim().replace(/^\||\|$/g,'').split('|').map(x=>x.trim());const head=row(line);i+=2;const rows=[];while(i<lines.length&&lines[i].trim().startsWith('|'))rows.push(row(lines[i++]));out+=`<table class="evidence-table"><thead><tr>${head.map(x=>`<th>${inlineMD(x)}</th>`).join('')}</tr></thead><tbody>${rows.map(r=>`<tr>${r.map(x=>`<td>${inlineMD(x)}</td>`).join('')}</tr>`).join('')}</tbody></table>`;continue}if(trim.startsWith('### ')){close();out+=`<h3>${inlineMD(trim.slice(4))}</h3>`;i++;continue}if(trim.startsWith('## ')){close();out+=`<h2>${inlineMD(trim.slice(3))}</h2>`;i++;continue}const ordered=trim.match(/^\d+\.\s+(.+)/),bullet=trim.match(/^[-*]\s+(.+)/);if(ordered||bullet){const tag=ordered?'ol':'ul';if(list!==tag){close();list=tag;out+=`<${tag} class="answer-list">`}out+=`<li>${inlineMD((ordered||bullet)[1])}</li>`;i++;continue}if(trim.startsWith('>')){close();out+=`<div class="warning-box">${inlineMD(trim.slice(1).trim())}</div>`;i++;continue}if(!trim){close();i++;continue}close();out+=`<p>${inlineMD(trim)}</p>`;i++}close();return out}
+function cites(ids){return (ids||[]).map(i=>`<span class="cite">[${Number(i)}]</span>`).join('')}
+function itemHTML(item){const commands=(item.commands||[]).length?`<pre><code>${esc(item.commands.join('\n'))}</code></pre>`:'';return `${esc(item.text)} ${cites(item.source_ids)}${commands}`}
+function structuredHTML(a){let out=`<h2>${esc(a.title||'Ответ по документам')}</h2><div class="direct-answer">${esc(a.direct_answer?.text||'')} ${cites(a.direct_answer?.source_ids)}</div>`;if(a.applicability?.length){out+='<h3>Применимость</h3><ul class="answer-list">'+a.applicability.map(x=>`<li>${itemHTML(x)}</li>`).join('')+'</ul>'}for(const s of a.sections||[]){out+=`<h3>${esc(s.heading)}</h3>`;if(s.style==='paragraphs'){out+=s.items.map(x=>`<div class="answer-paragraph">${itemHTML(x)}</div>`).join('')}else{const tag=s.style==='steps'?'ol':'ul';out+=`<${tag} class="answer-list">`+s.items.map(x=>`<li>${itemHTML(x)}</li>`).join('')+`</${tag}>`}}for(const t of a.tables||[]){out+=`<h3>${esc(t.heading)}</h3><table class="evidence-table"><thead><tr>${t.columns.map(x=>`<th>${esc(x)}</th>`).join('')}</tr></thead><tbody>${t.rows.map(row=>`<tr>${row.map(x=>`<td>${esc(x)}</td>`).join('')}</tr>`).join('')}</tbody></table>${cites(t.source_ids)}`}if(a.warnings?.length){out+='<h3>Важно</h3>'+a.warnings.map(x=>`<div class="warning-box">${itemHTML(x)}</div>`).join('')}if(a.missing_information?.length){out+='<h3>В документах не уточняется</h3><div class="missing-box"><ul class="answer-list">'+a.missing_information.map(x=>`<li>${esc(x)}</li>`).join('')+'</ul></div>'}return out}
+function renderQuiz(quiz){const id='quiz-'+(++quizSeq);quizStore[id]=quiz;const countLabel=quiz.generated_count===quiz.requested_count?`${quiz.questions.length} ВОПРОСОВ`:`${quiz.questions.length} ИЗ ${quiz.requested_count} ВОПРОСОВ`;let out=`<div class="quiz" id="${id}"><div class="quiz-head"><h2>${esc(quiz.title)}</h2><span class="quiz-count">${countLabel}</span></div><div class="quiz-instructions">${esc(quiz.instructions)}</div>`;quiz.questions.forEach((q,qi)=>{out+=`<section class="quiz-question" data-question="${qi}"><h3>${qi+1}. ${esc(q.question)}</h3>`;q.options.forEach((option,oi)=>{const input=`${id}-q${qi}-o${oi}`;out+=`<label class="quiz-option" data-option="${oi}" for="${input}"><input type="radio" id="${input}" name="${id}-q${qi}" value="${oi}"><span>${esc(option)}</span></label>`});out+=`<div class="quiz-explanation"><b>Пояснение:</b> ${esc(q.explanation)} ${cites(q.source_ids)}</div></section>`});out+=`<div class="quiz-actions"><button type="button" onclick="gradeQuiz('${id}')">Проверить ответы</button><button type="button" class="export-button" onclick="downloadQuiz('${id}',false,this)">Скачать без ответов</button><button type="button" class="export-button" onclick="downloadQuiz('${id}',true,this)">Скачать с ответами</button><span class="quiz-result" aria-live="polite"></span></div></div>`;return out}
+function gradeQuiz(id){const quiz=quizStore[id],root=document.getElementById(id);if(!quiz||!root)return;let score=0,answered=0;quiz.questions.forEach((q,qi)=>{const box=root.querySelector(`[data-question="${qi}"]`),chosen=box.querySelector('input:checked');box.classList.add('graded');box.querySelectorAll('input').forEach(x=>x.disabled=true);box.querySelector(`[data-option="${q.correct_index}"]`).classList.add('is-correct');if(chosen){answered++;const value=Number(chosen.value);if(value===q.correct_index){score++;box.classList.add('correct')}else{box.classList.add('wrong');box.querySelector(`[data-option="${value}"]`).classList.add('is-wrong')}}else{box.classList.add('wrong')}});const percent=Math.round(score/quiz.questions.length*100);root.querySelector('.quiz-result').textContent=`Результат: ${score} из ${quiz.questions.length} (${percent}%)${answered<quiz.questions.length?' · без ответа: '+(quiz.questions.length-answered):''}`;const button=root.querySelector('.quiz-actions button');button.disabled=true;button.textContent='Проверено'}
+async function downloadQuiz(id,withAnswers,button){const quiz=quizStore[id];if(!quiz)return;const old=button.textContent;button.disabled=true;button.textContent='Подготовка DOCX…';try{const response=await fetch('/api/quiz/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({quiz,with_answers:withAnswers})});if(!response.ok){let message=`HTTP ${response.status}`;try{message=(await response.json()).error||message}catch{}throw new Error(message)}const blob=await response.blob(),link=document.createElement('a');link.href=URL.createObjectURL(blob);link.download=withAnswers?'Тест_с_ответами.docx':'Тест_без_ответов.docx';document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(link.href),1000)}catch(error){alert(`Не удалось скачать тест: ${error.message}`)}finally{button.disabled=false;button.textContent=old}}
+function addMsg(kind,html){const d=document.createElement('div');d.className='msg '+kind;d.innerHTML=html;chat.appendChild(d);d.scrollIntoView({behavior:'smooth',block:'end'});return d}
+async function api(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});let data={};try{data=await r.json()}catch{}if(!r.ok)throw new Error(data.error||`HTTP ${r.status}`);return data}
+function selectedSources(){return [...document.querySelectorAll('.doc input:checked')].map(x=>x.value)}
+async function loadStatus(){try{const s=await api('/api/status');$('#status').className='status'+(s.error?' bad':'');$('#status').textContent=s.error||`${s.documents.filter(x=>x.indexed).length} док. · ${s.chunks} фрагм. · ${s.mode}${s.reranker?' + rerank':''} · ${s.model}`;const box=$('#docs');box.innerHTML=s.documents.length?'':'<span class="empty">Документов пока нет</span>';for(const d of s.documents){const label=document.createElement('label');label.className='doc';label.innerHTML=`<input type="checkbox" ${d.indexed?'checked':'disabled'} value="${esc(d.name)}"><span>${esc(d.name)} <small class="meta">${Math.ceil(d.size/1024)} КБ${d.indexed?'':' · не проиндексирован'}</small></span>`;box.appendChild(label)}}catch(e){$('#status').className='status bad';$('#status').textContent=e.message}}
+function fileData(file){return new Promise((ok,bad)=>{const r=new FileReader();r.onload=()=>ok(String(r.result).split(',')[1]);r.onerror=bad;r.readAsDataURL(file)})}
+$('#files').addEventListener('change',async e=>{const files=[...e.target.files];if(!files.length)return;for(let i=0;i<files.length;i++){const f=files[i];$('#uploadState').textContent=`Приём ${i+1}/${files.length}: ${f.name}`;try{await api('/api/upload',{name:f.name,data:await fileData(f)})}catch(err){$('#uploadState').textContent=`Ошибка · ${f.name}: ${err.message}`;await loadStatus();return}}$('#uploadState').textContent='Материалы приняты. Индекс актуализирован.';e.target.value='';await loadStatus()});
+$('#reindex').onclick=async()=>{const b=$('#reindex');b.disabled=true;b.textContent='Формирование индекса…';try{await api('/api/reindex',{});await loadStatus()}catch(e){alert(e.message)}finally{b.disabled=false;b.textContent='Обновить индекс'}};
+async function send(){const q=$('#question').value.trim();if(!q)return;const sources=selectedSources();if(!sources.length){alert('Выберите хотя бы один документ слева');return}const b=$('#send');b.disabled=true;$('#question').value='';addMsg('user',esc(q));const wait=addMsg('assistant','<span class="spinner">Выполняется поиск, проверка оснований и формирование материала…</span>');try{const prior=history.slice(-6);const res=await api('/api/ask',{question:q,history:prior,sources});const rendered=res.quiz?renderQuiz(res.quiz):(res.structured?structuredHTML(res.structured):fmt(res.answer));const used=new Set(res.used_source_ids||[]);const visible=res.hits.map((h,i)=>({h,i:i+1})).filter(x=>!used.size||used.has(x.i));let src='';if(visible.length){src='<details class="sources"><summary>Документальные основания</summary><div class="sources-body">'+visible.map(({h,i})=>{const m=h.meta,href='/doc/'+encodeURIComponent(m.source);return `<div class="source"><a target="_blank" href="${href}${m.source.toLowerCase().endsWith('.pdf')?'#page='+m.page:''}">[${i}] ${esc(m.source)}</a>${m.page?' · стр. '+m.page:''}${m.section?' · '+esc(m.section):''}<div class="excerpt">${esc(h.text.slice(0,380))}</div></div>`}).join('')+'</div></details>'}const notice=res.notice?`<div class="warning-box">${esc(res.notice)}</div>`:'';wait.innerHTML=`<div class="answer">${rendered}</div>${notice}${src}<div class="meta">Поиск ${(res.t_retrieve*1000).toFixed(0)} мс · формирование ${(res.t_llm).toFixed(1)} с</div>`;history.push({role:'user',content:q},{role:'assistant',content:res.answer})}catch(e){wait.innerHTML=`<span style="color:var(--danger)">${esc(e.message)}</span>`}finally{b.disabled=false;wait.scrollIntoView({behavior:'smooth',block:'end'})}}
+$('#quizQuick').onclick=()=>{$('#question').value='Создай тест из 8 вопросов по выбранным материалам';$('#question').focus()};$('#send').onclick=send;$('#question').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});loadStatus();
+</script></body></html>"""
+
+
+def _documents():
+    if not config.DOCS_DIR.exists():
+        return []
+    out = []
+    for p in sorted(config.DOCS_DIR.rglob("*")):
+        if p.is_file() and p.suffix.lower() in config.ALLOWED_EXTENSIONS:
+            out.append({"name": str(p.relative_to(config.DOCS_DIR)).replace("\\", "/"),
+                        "size": p.stat().st_size})
+    return out
+
+
+def _reload_index():
+    global SEARCHER, LAST_ERROR
+    result = build_index(progress=lambda _message: None)
+    new_searcher = Searcher()
+    with STATE_LOCK:
+        SEARCHER = new_searcher
+        LAST_ERROR = ""
+    return result
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "LocalDocumentRAG/2"
+
+    def log_message(self, *_args):
+        pass
+
+    def _send(self, code, body, ctype="text/html; charset=utf-8"):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, code, data):
+        self._send(code, json.dumps(data, ensure_ascii=False).encode("utf-8"),
+                   "application/json; charset=utf-8")
+
+    def _download(self, body, filename):
+        encoded_name = urllib.parse.quote(filename)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+        self.send_header("Content-Disposition", f"attachment; filename*=UTF-8''{encoded_name}")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self, max_bytes=None):
+        limit = max_bytes or (config.UPLOAD_MAX_MB * 1024 * 1024 * 2 + 65536)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+        except ValueError as e:
+            raise ValueError("Некорректный Content-Length") from e
+        if size <= 0 or size > limit:
+            raise ValueError("Запрос пуст или превышает допустимый размер")
+        try:
+            return json.loads(self.rfile.read(size))
+        except (json.JSONDecodeError, UnicodeDecodeError) as e:
+            raise ValueError("Некорректный JSON") from e
+
+    def do_GET(self):
+        u = urllib.parse.urlparse(self.path)
+        if u.path == "/":
+            return self._send(200, PAGE.encode("utf-8"))
+        if u.path == "/api/status":
+            with STATE_LOCK:
+                s = SEARCHER
+                error = LAST_ERROR
+            indexed_sources = {c["source"] for c in s.chunks} if s else set()
+            documents = _documents()
+            for item in documents:
+                item["indexed"] = item["name"] in indexed_sources
+            return self._json(200, {"documents": documents, "indexed": bool(s),
+                                    "chunks": len(s.chunks) if s else 0,
+                                    "built": s.built if s else "", "mode": config.SEARCH_MODE,
+                                    "reranker": config.RERANK_ENABLED,
+                                    "model": config.LLM_MODEL if config.USE_LLM else "LLM выключена",
+                                    "error": error})
+        if u.path.startswith("/doc/"):
+            rel = urllib.parse.unquote(u.path[5:])
+            p = (config.DOCS_DIR / rel).resolve()
+            if config.DOCS_DIR.resolve() not in p.parents or not p.is_file():
+                return self._send(404, "Файл не найден".encode("utf-8"), "text/plain; charset=utf-8")
+            ctype = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+            return self._send(200, p.read_bytes(), ctype)
+        return self._json(404, {"error": "Маршрут не найден"})
+
+    def do_POST(self):
+        global LAST_ERROR
+        u = urllib.parse.urlparse(self.path)
+        try:
+            if u.path == "/api/ask":
+                data = self._read_json(256 * 1024)
+                question = str(data.get("question", "")).strip()
+                if not question or len(question) > 4000:
+                    raise ValueError("Вопрос пуст или слишком длинный")
+                with STATE_LOCK:
+                    searcher = SEARCHER
+                if not searcher:
+                    raise RuntimeError("Индекс не готов: загрузите документы и выполните индексацию")
+                sources = data.get("sources") or None
+                if sources is not None and not isinstance(sources, list):
+                    raise ValueError("Некорректный список источников")
+                result = ask(searcher, question, data.get("history") or [], sources)
+                return self._json(200, result)
+
+            if u.path == "/api/quiz/export":
+                data = self._read_json(1024 * 1024)
+                with_answers = data.get("with_answers") is True
+                content = build_quiz_docx(data.get("quiz"), with_answers)
+                filename = "Тест_с_ответами.docx" if with_answers else "Тест_без_ответов.docx"
+                return self._download(content, filename)
+
+            if u.path == "/api/upload":
+                data = self._read_json()
+                name = str(data.get("name", ""))
+                if not name or Path(name).name != name or "\x00" in name:
+                    raise ValueError("Недопустимое имя файла")
+                ext = Path(name).suffix.lower()
+                if ext not in config.ALLOWED_EXTENSIONS:
+                    raise ValueError(f"Формат {ext or '(без расширения)'} не поддерживается")
+                try:
+                    content = base64.b64decode(data.get("data", ""), validate=True)
+                except (binascii.Error, ValueError, TypeError) as e:
+                    raise ValueError("Не удалось декодировать файл") from e
+                if not content or len(content) > config.UPLOAD_MAX_MB * 1024 * 1024:
+                    raise ValueError(f"Файл пуст или больше {config.UPLOAD_MAX_MB} МБ")
+                config.DOCS_DIR.mkdir(parents=True, exist_ok=True)
+                dest = config.DOCS_DIR / name
+                if dest.exists():
+                    return self._json(409, {"error": "Файл с таким именем уже существует"})
+                temp = dest.with_name(dest.name + ".uploading")
+                temp.write_bytes(content)
+                os.replace(temp, dest)
+                try:
+                    result = _reload_index()
+                except Exception as e:
+                    LAST_ERROR = str(e)
+                    raise
+                return self._json(201, {"ok": True, "index": result})
+
+            if u.path == "/api/reindex":
+                self._read_json(8192)
+                try:
+                    result = _reload_index()
+                except Exception as e:
+                    LAST_ERROR = str(e)
+                    raise
+                return self._json(200, {"ok": True, "index": result})
+            return self._json(404, {"error": "Маршрут не найден"})
+        except ValueError as e:
+            return self._json(400, {"error": str(e)})
+        except Exception as e:
+            return self._json(500, {"error": str(e)})
+
+
+def main():
+    global SEARCHER, LAST_ERROR
+    if config.CHUNKS_FILE.exists():
+        try:
+            SEARCHER = Searcher()
+        except Exception as e:
+            LAST_ERROR = str(e)
+    srv = ThreadingHTTPServer((config.WEB_HOST, config.WEB_PORT), Handler)
+    print(f"Открой в браузере: http://{config.WEB_HOST}:{config.WEB_PORT}  (остановить: Ctrl+C)")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()

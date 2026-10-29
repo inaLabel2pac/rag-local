@@ -1,0 +1,6 @@
+# Совместимый список зависимостей для прежней команды установки hybrid-режима:
+pypdf
+python-docx
+openpyxl
+requests
+numpy
