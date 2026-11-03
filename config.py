@@ -73,6 +73,10 @@ EMBED_BATCH_SIZE = 32
 EMBED_TIMEOUT = 600
 EMBED_INDEX_KEEP_ALIVE = "10m"  # между пакетами во время индексации
 EMBED_QUERY_KEEP_ALIVE = 0       # после поиска освобождаем память для Qwen
+# Индексация может использовать свободную GPU автоматически. Короткий embedding
+# вопроса считаем на CPU, чтобы не вытеснять Qwen из 8 ГБ видеопамяти.
+EMBED_INDEX_NUM_GPU = None
+EMBED_QUERY_NUM_GPU = 0
 
 # ---------------- Языковая модель ----------------
 USE_LLM = True
@@ -94,6 +98,12 @@ JSON_RETRY_ATTEMPTS = 2
 JSON_RETRY_EXTRA_TOKENS = 600
 OVERVIEW_CONTEXT_CHUNKS = 14
 OVERVIEW_MAX_SOURCES = 2
+
+# ---------------- Учебные планы ----------------
+# План строится по всему выбранному материалу, а не по нескольким top-k фрагментам.
+LEARNING_PLAN_CONTEXT_CHUNKS = 14
+LEARNING_PLAN_NUM_CTX = 8192
+LEARNING_PLAN_NUM_PREDICT = 2600
 
 # ---------------- Проверка знаний ----------------
 # Запросы вида «создай тест из 10 вопросов» автоматически включают этот режим.

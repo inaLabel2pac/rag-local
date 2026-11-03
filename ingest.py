@@ -205,12 +205,15 @@ def build_vectors(chunks):
     for start in range(0, len(texts), config.EMBED_BATCH_SIZE):
         batch = texts[start:start + config.EMBED_BATCH_SIZE]
         is_last = start + config.EMBED_BATCH_SIZE >= len(texts)
+        options = ({"num_gpu": config.EMBED_INDEX_NUM_GPU}
+                   if config.EMBED_INDEX_NUM_GPU is not None else {})
         try:
             response = session.post(
                 f"{config.OLLAMA_URL}/api/embed",
                 json={"model": config.EMBED_MODEL, "input": batch,
                       "truncate": True,
-                      "keep_alive": 0 if is_last else config.EMBED_INDEX_KEEP_ALIVE},
+                      "keep_alive": 0 if is_last else config.EMBED_INDEX_KEEP_ALIVE,
+                      "options": options},
                 timeout=config.EMBED_TIMEOUT,
             )
         except requests.exceptions.ConnectionError as e:

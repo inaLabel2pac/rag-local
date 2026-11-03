@@ -8,10 +8,12 @@ import config
 from chunking import make_chunks, tokenize
 from ingest import _HTMLText, extract_technical_metadata
 from rag import (Searcher, _chat_json, _numbers_supported_with_question,
-                 _retrieval_question, extract_evidence, is_overview_request, is_quiz_request,
+                 _retrieval_question, extract_evidence, is_learning_plan_request,
+                 is_overview_request, is_quiz_request,
                  plan_retrieval_queries, quiz_question_count, select_overview_context,
                  select_quiz_context,
-                 validate_generated_answer, validate_quiz, verified_source_fallback)
+                 validate_generated_answer, validate_learning_plan, validate_quiz,
+                 verified_source_fallback)
 from reranker import rerank_hits
 
 
@@ -280,6 +282,31 @@ class QuizTests(unittest.TestCase):
         quiz = validate_quiz(raw, hits, 2)
         self.assertEqual(len(quiz["questions"]), 1)
         self.assertIn("2048", quiz["questions"][0]["options"][0])
+
+
+class LearningPlanTests(unittest.TestCase):
+    def test_learning_plan_intent_does_not_capture_configuration_plan(self):
+        self.assertTrue(is_learning_plan_request("Составь план обучения по этому документу"))
+        self.assertTrue(is_learning_plan_request("Разработай программу изучения материала"))
+        self.assertFalse(is_learning_plan_request("Составь план настройки Cisco"))
+        self.assertFalse(is_learning_plan_request("Что такое план обучения?"))
+
+    def test_learning_plan_requires_exact_document_quote(self):
+        hits = [{"text": "Цифровая дидактика организует обучение в цифровой среде.",
+                 "meta": {"source": "manual.pdf", "page": 1, "section": "Основы"}}]
+        base = {"title": "Курс", "purpose": "Изучить цифровую дидактику.",
+                "final_assessment": "Объяснить материал.", "modules": [{
+                    "title": "Основы", "topics": ["Цифровая дидактика"],
+                    "learning_outcome": "Объяснить понятие своими словами.",
+                    "practice": "Составить схему понятий.",
+                    "assessment": "Ответить на вопросы.",
+                    "evidence_quote": "Цифровая дидактика организует обучение в цифровой среде.",
+                    "source_ids": [1],
+                }]}
+        self.assertEqual(len(validate_learning_plan(base, hits)["modules"]), 1)
+        base["modules"][0]["evidence_quote"] = "Выдуманная цитата"
+        with self.assertRaises(RuntimeError):
+            validate_learning_plan(base, hits)
 
 
 if __name__ == "__main__":
