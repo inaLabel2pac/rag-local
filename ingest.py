@@ -3,6 +3,7 @@
 import json
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,31 @@ import config
 from chunking import chunks_fingerprint, make_chunks
 
 EXTS = set(config.ALLOWED_EXTENSIONS)
+
+_VENDOR_NAMES = ("Cisco", "Huawei", "Juniper", "MikroTik", "Zyxel", "Eltex",
+                 "D-Link", "Aruba", "Fortinet", "HPE", "Nokia")
+_VERSION_RE = re.compile(
+    r"\b(?:version|версия|release|релиз|firmware|прошивка|ios(?:\s+xe)?|nx-os)"
+    r"\s*[:№#v-]*\s*([a-z]?\d+(?:\.\d+){1,4}(?:\([a-z0-9.]+\))?)",
+    re.I,
+)
+_MODEL_RE = re.compile(
+    r"\b(?:model|модель|platform|платформа)\s*[:№#-]*\s*"
+    r"([A-ZА-Я0-9][A-ZА-Я0-9._/-]{2,31})",
+    re.I,
+)
+
+
+def extract_technical_metadata(source, pages):
+    """Извлекает только явно подписанные модель/версию, не пытаясь угадывать их."""
+    text = f"{source}\n" + "\n".join(value for _, value in pages)[:60000]
+    lowered = text.lower()
+    vendors = [name for name in _VENDOR_NAMES if name.lower() in lowered]
+    versions = list(dict.fromkeys(
+        match.group(1).rstrip(".,;:") for match in _VERSION_RE.finditer(text)))[:12]
+    models = list(dict.fromkeys(
+        match.group(1).rstrip(".,;:") for match in _MODEL_RE.finditer(text)))[:12]
+    return {"vendors": vendors, "models": models, "versions": versions}
 
 
 def read_pdf(path):
@@ -248,6 +274,7 @@ def build_index(progress=print):
             progress(f"[ПРОПУЩЕН] {rel}: не удалось прочитать ({e})")
             skipped.append({"source": rel, "reason": str(e)})
             continue
+        technical = extract_technical_metadata(rel, pages)
         if sum(len(t.strip()) for _, t in pages) < 50:
             reason = ("текст не распознан: документ пуст, качество скана недостаточно "
                       "или OCR недоступен")
@@ -258,9 +285,11 @@ def build_index(progress=print):
                             config.CHUNK_OVERLAP_CHARS)
         for i, ch in enumerate(parts):
             chunks.append({"id": f"{rel}::{i}", "source": rel, "page": int(ch["page"]),
-                           "section": ch["section"], "text": ch["text"]})
+                           "section": ch["section"],
+                           "section_path": ch.get("section_path", [ch["section"]] if ch["section"] else []),
+                           "text": ch["text"]})
         meta = _file_meta(path, rel)
-        meta.update({"pages": len(pages), "chunks": len(parts)})
+        meta.update({"pages": len(pages), "chunks": len(parts), "technical": technical})
         documents.append(meta)
         progress(f"[OK] {rel}: {len(pages)} стр., {len(parts)} фрагментов")
 
@@ -268,7 +297,7 @@ def build_index(progress=print):
         raise RuntimeError("Нечего индексировать: ни один документ не удалось прочитать")
 
     config.INDEX_DIR.mkdir(parents=True, exist_ok=True)
-    data = {"schema": 2, "built": time.strftime("%Y-%m-%d %H:%M:%S"),
+    data = {"schema": 3, "built": time.strftime("%Y-%m-%d %H:%M:%S"),
             "mode": config.SEARCH_MODE, "documents": documents, "skipped": skipped, "chunks": chunks}
     # Атомарная замена: работающий поиск никогда не увидит наполовину записанный JSON.
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=config.INDEX_DIR,

@@ -45,6 +45,16 @@ STRONG_BM25_SCORE = 3.0  # точное сильное совпадение мо
 MIN_QUERY_COVERAGE = 0.20  # доля значимых слов вопроса, найденных во фрагменте
 MIN_VECTOR_SCORE = 0.28  # калибруется на questions.csv для выбранной embedding-модели
 
+# Для сложных вопросов поиск сначала выбирает разделы, затем собирает фрагменты
+# по нескольким аспектам запроса (условия, шаги, команды, проверка, ограничения).
+HIERARCHICAL_RETRIEVAL = True
+HIERARCHICAL_SECTION_LIMIT = 8
+HIERARCHICAL_ANCHORS = 3
+HIERARCHICAL_PER_QUERY = 2
+HIERARCHICAL_TOP_K = 10
+HIERARCHICAL_CONTEXT_MAX = 14
+HIERARCHICAL_MAX_QUERIES = 6
+
 # Cross-encoder повторно оценивает пары «вопрос–фрагмент» после hybrid-поиска.
 # Работает на CPU через ONNX и не занимает видеопамять Qwen.
 RERANK_ENABLED = True
@@ -82,7 +92,7 @@ EVIDENCE_NUM_CTX = 8192
 EVIDENCE_NUM_PREDICT = 2000
 JSON_RETRY_ATTEMPTS = 2
 JSON_RETRY_EXTRA_TOKENS = 600
-OVERVIEW_CONTEXT_CHUNKS = 10
+OVERVIEW_CONTEXT_CHUNKS = 14
 OVERVIEW_MAX_SOURCES = 2
 
 # ---------------- Проверка знаний ----------------

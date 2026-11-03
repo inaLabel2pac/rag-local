@@ -8,6 +8,42 @@ from chunking import BM25, chunks_fingerprint, rrf, tokenize
 NOT_FOUND = "В загруженных документах ответа не найдено."
 
 
+def plan_retrieval_queries(question, overview=False):
+    """Декомпозирует сложный технический вопрос без обращения к LLM."""
+    import re
+    original = " ".join(str(question).split()).strip()
+    if not original:
+        return []
+    topic = re.sub(
+        r"\b(?:дай|предоставь|покажи|расскажи|объясни|подробно|полностью|полную|всю|"
+        r"информацию|сведения|обзор|для|подготовки|подготовка|к|опросу|экзамену)\b",
+        " ", original, flags=re.I)
+    topic = " ".join(topic.split()).strip(" ,.:;—-") or original
+    q = original.lower().replace("ё", "е")
+    if overview:
+        facets = (
+            "назначение общая характеристика применимость",
+            "структура состав компоненты параметры характеристики",
+            "требования ограничения совместимость условия",
+            "настройка порядок действий команды примеры",
+            "проверка диагностика контроль результата неисправности",
+            "предупреждения безопасность особенности",
+        )
+    elif any(word in q for word in ("настро", "установ", "порядок", "инструкц", "что делать")):
+        facets = ("условия требования подготовка", "порядок шаги команды",
+                  "проверка контроль результата", "ошибки предупреждения откат")
+    elif any(word in q for word in ("не работает", "ошибк", "неисправ", "диагност", "устран")):
+        facets = ("симптомы причины", "диагностика команды проверки",
+                  "устранение порядок действий", "контроль результата предупреждения")
+    elif any(word in q for word in ("сравн", "отлич", "разниц")):
+        facets = ("назначение применимость", "характеристики параметры",
+                  "ограничения преимущества недостатки")
+    else:
+        return [original]
+    queries = [original] + [f"{topic} {facet}" for facet in facets]
+    return list(dict.fromkeys(queries))[:config.HIERARCHICAL_MAX_QUERIES]
+
+
 class Searcher:
     """Поиск по фрагментам. Режим bm25 не требует нейросетей, hybrid добавляет поиск по смыслу."""
 
@@ -24,11 +60,50 @@ class Searcher:
         if not self.chunks:
             raise RuntimeError("Индекс пуст. Запусти заново: python ingest.py")
         self.pos = {c["id"]: i for i, c in enumerate(self.chunks)}
+        self.document_meta = {item.get("source", ""): item.get("technical", {})
+                              for item in self.documents}
         self.n_docs = len({c["source"] for c in self.chunks})
         self.bm25 = BM25([tokenize(c["section"] + " " + c["text"]) for c in self.chunks])
+        self._build_section_index()
         self.vectors = self.vector_meta = None
         if self.mode == "hybrid":
             self._init_vectors()
+
+    def _build_section_index(self):
+        """Строит лёгкий уровень документа/раздела поверх существующих чанков."""
+        groups = {}
+        for index, chunk in enumerate(self.chunks):
+            path = chunk.get("section_path") or ([chunk.get("section", "")]
+                                                  if chunk.get("section") else [])
+            title = " > ".join(item for item in path if item)
+            if not title:
+                title = f"Страница {chunk.get('page', 0)}"
+            key = (chunk["source"], title)
+            groups.setdefault(key, []).append(index)
+        self.sections = []
+        self.chunk_section = {}
+        for section_index, ((source, title), indices) in enumerate(groups.items()):
+            text = "\n".join(self.chunks[i]["text"] for i in indices)
+            self.sections.append({"source": source, "title": title,
+                                  "indices": indices, "text": text[:12000]})
+            for chunk_index in indices:
+                self.chunk_section[chunk_index] = section_index
+        self.section_bm25 = BM25([
+            tokenize(section["source"] + " " + section["title"] + " " + section["text"])
+            for section in self.sections
+        ])
+
+    def _chunk_hit(self, index, score=0.0, coverage=0.0, **extra):
+        chunk = self.chunks[index]
+        technical = self.document_meta.get(chunk["source"], {})
+        hit = {"id": chunk["id"], "text": chunk["text"], "score": round(score, 3),
+               "coverage": round(coverage, 3),
+               "meta": {"source": chunk["source"], "page": chunk["page"],
+                        "section": chunk.get("section", ""),
+                        "section_path": chunk.get("section_path", []),
+                        "technical": technical}}
+        hit.update(extra)
+        return hit
 
     def _init_vectors(self):
         try:
@@ -116,14 +191,113 @@ class Searcher:
             ranked = bm_idx
         hits = []
         for i in ranked[:pool_k]:
-            c = self.chunks[i]
-            hits.append({"id": c["id"], "text": c["text"], "score": round(scores[i], 3),
-                         "coverage": round(coverage(i), 3),
-                         "meta": {"source": c["source"], "page": c["page"], "section": c["section"]}})
+            hits.append(self._chunk_hit(i, scores[i], coverage(i)))
         if config.RERANK_ENABLED and len(hits) > 1:
             from reranker import rerank_hits
             return rerank_hits(question, hits, k)
         return hits[:k]
+
+    def search_hierarchical(self, question, sources=None, overview=False, k=None):
+        """Выбирает релевантные разделы и собирает факты по аспектам вопроса."""
+        k = k or config.HIERARCHICAL_TOP_K
+        queries = plan_retrieval_queries(question, overview=overview)
+        if len(queries) <= 1:
+            return self.search(question, k=k, sources=sources)
+        allowed_sources = set(sources or ())
+        eligible_chunks = [i for i, chunk in enumerate(self.chunks)
+                           if not allowed_sources or chunk["source"] in allowed_sources]
+        eligible_sections = [i for i, section in enumerate(self.sections)
+                             if not allowed_sources or section["source"] in allowed_sources]
+        if not eligible_chunks or not eligible_sections:
+            return []
+
+        anchors = self.search(question, k=min(config.HIERARCHICAL_ANCHORS, k), sources=sources)
+        selected_sections, section_fusion = [], {}
+        for hit in anchors:
+            chunk_index = self.pos.get(hit["id"])
+            section_index = self.chunk_section.get(chunk_index)
+            if section_index is not None and section_index not in selected_sections:
+                selected_sections.append(section_index)
+        for query in queries:
+            tokens = tokenize(query)
+            if not tokens:
+                continue
+            scores = self.section_bm25.get_scores(tokens)
+            ranked = sorted(eligible_sections, key=scores.__getitem__, reverse=True)
+            for rank, section_index in enumerate(ranked[:config.HIERARCHICAL_SECTION_LIMIT], 1):
+                if scores[section_index] <= 0:
+                    continue
+                section_fusion[section_index] = section_fusion.get(section_index, 0.0) + 1.0 / rank
+        for section_index in sorted(section_fusion, key=section_fusion.get, reverse=True):
+            if section_index not in selected_sections:
+                selected_sections.append(section_index)
+            if len(selected_sections) >= config.HIERARCHICAL_SECTION_LIMIT:
+                break
+        selected_set = set(selected_sections)
+        base_tokens = set(tokenize(question))
+        candidates = {}
+
+        def register(index, query, rank, lexical_score, anchor=None):
+            item = candidates.setdefault(index, {"fusion": 0.0, "queries": [], "anchor": anchor})
+            item["fusion"] += 2.0 if anchor is not None else 1.0 / max(rank, 1)
+            if query and query not in item["queries"]:
+                item["queries"].append(query)
+            if anchor is not None:
+                item["anchor"] = anchor
+            item["lexical_score"] = max(float(lexical_score), item.get("lexical_score", 0.0))
+
+        for anchor in anchors:
+            index = self.pos.get(anchor["id"])
+            if index is not None:
+                register(index, queries[0], 1, anchor.get("score", 0.0), anchor=anchor)
+
+        per_query = {}
+        for query in queries:
+            q_tokens = tokenize(query)
+            if not q_tokens:
+                continue
+            scores = self.bm25.get_scores(q_tokens)
+            ranked = sorted(
+                (index for index in eligible_chunks
+                 if not selected_set or self.chunk_section.get(index) in selected_set),
+                key=scores.__getitem__, reverse=True)
+            accepted = []
+            for index in ranked:
+                if scores[index] <= 0:
+                    break
+                chunk_tokens = set(tokenize(self.chunks[index].get("section", "") + " "
+                                            + self.chunks[index]["text"]))
+                if base_tokens and not (base_tokens & chunk_tokens):
+                    continue
+                accepted.append(index)
+                register(index, query, len(accepted), scores[index])
+                if len(accepted) >= config.HIERARCHICAL_PER_QUERY:
+                    break
+            per_query[query] = accepted
+
+        ordered = []
+        # Сначала по одному лучшему фрагменту каждого аспекта: это защищает широкий
+        # ответ от ситуации, когда все места занял один хорошо совпавший раздел.
+        for query in queries:
+            for index in per_query.get(query, []):
+                if index not in ordered:
+                    ordered.append(index)
+                    break
+        for index in sorted(candidates, key=lambda value: candidates[value]["fusion"], reverse=True):
+            if index not in ordered:
+                ordered.append(index)
+        hits = []
+        for index in ordered[:k]:
+            data = candidates[index]
+            anchor = data.get("anchor")
+            if anchor is not None:
+                hit = dict(anchor)
+            else:
+                hit = self._chunk_hit(index, data.get("lexical_score", 0.0))
+            hit["hierarchical"] = True
+            hit["matched_queries"] = data["queries"]
+            hits.append(hit)
+        return hits
 
     def expand_context(self, hits, max_chunks=None, radius=None):
         """Добавляет соседние чанки к лучшим совпадениям без повторов.
@@ -153,10 +327,7 @@ class Searcher:
                     chunk = self.chunks[idx]
                     if chunk["source"] != hit["meta"]["source"]:
                         continue
-                    add({"id": chunk["id"], "text": chunk["text"], "score": 0.0,
-                         "coverage": 0.0, "context_neighbor": True,
-                         "meta": {"source": chunk["source"], "page": chunk["page"],
-                                  "section": chunk["section"]}})
+                    add(self._chunk_hit(idx, context_neighbor=True))
         return expanded
 
 
@@ -509,6 +680,37 @@ def _overview_evidence_excerpt(text, max_chars=500):
     return value[:cut + 1].strip() if cut >= 120 else value[:max_chars].strip()
 
 
+def _technical_scope_context(hits, question):
+    """Передаёт модели явно извлечённые модели/версии и запрещает их смешивать."""
+    lines, versions = [], set()
+    seen_sources = set()
+    for hit in hits:
+        meta = hit.get("meta", {})
+        source = meta.get("source", "")
+        technical = meta.get("technical") or {}
+        if not technical or source in seen_sources:
+            continue
+        seen_sources.add(source)
+        values = []
+        for label, key in (("производитель", "vendors"), ("модель", "models"),
+                           ("версия", "versions")):
+            items = [str(item) for item in technical.get(key, []) if str(item).strip()]
+            if items:
+                values.append(f"{label}: {', '.join(items)}")
+            if key == "versions":
+                versions.update(items)
+        if values:
+            lines.append(f"{source}: " + "; ".join(values))
+    if not lines:
+        return "(явные модель и версия не извлечены)"
+    q = str(question).lower()
+    warning = ""
+    if len(versions) > 1 and not any(version.lower() in q for version in versions):
+        warning = ("\nОбнаружено несколько явно указанных версий. Не объединяй их команды и "
+                   "параметры; отрази конфликт или запроси уточнение версии.")
+    return "\n".join(lines) + warning
+
+
 def extract_evidence(question, hits, history=None):
     context = "\n\n".join(
         f"<source id=\"{i}\" file=\"{h['meta']['source']}\" page=\"{h['meta'].get('page', 0)}\" "
@@ -518,6 +720,9 @@ def extract_evidence(question, hits, history=None):
 
 Контекст предыдущих вопросов:
 {_history_context(history) or '(нет)'}
+
+Явно извлечённая область применимости документов:
+{_technical_scope_context(hits, question)}
 
 Источники:
 {context}
@@ -855,6 +1060,16 @@ def is_overview_request(question):
             or bool(re.search(r"подготов\w*\s+к\s+(?:опрос|экзамен|зачет)", q)))
 
 
+def needs_hierarchical_retrieval(question):
+    """Широкие, процедурные и диагностические вопросы требуют нескольких разделов."""
+    q = str(question).lower().replace("ё", "е")
+    markers = ("как настро", "как установ", "пошаг", "порядок", "инструкц",
+               "не работает", "ошибк", "неисправ", "диагност", "устран",
+               "сравн", "отлич", "разниц", "подроб", "углублен", "все этап")
+    return config.HIERARCHICAL_RETRIEVAL and (
+        is_overview_request(question) or any(marker in q for marker in markers))
+
+
 # ------------------------------------------------------------------ проверка знаний
 QUIZ_SCHEMA = {
     "type": "object",
@@ -916,7 +1131,8 @@ def _quiz_topic(question):
 def _chunk_hit(chunk):
     return {"id": chunk["id"], "text": chunk["text"], "score": 0.0, "coverage": 0.0,
             "meta": {"source": chunk["source"], "page": chunk["page"],
-                     "section": chunk["section"]}}
+                     "section": chunk["section"],
+                     "section_path": chunk.get("section_path", [])}}
 
 
 def select_overview_context(searcher, question, sources=None, limit=None):
@@ -949,6 +1165,11 @@ def select_overview_context(searcher, question, sources=None, limit=None):
     selected = (matched or indexed_sources)[:config.OVERVIEW_MAX_SOURCES]
     grouped = {source: [chunk for chunk in searcher.chunks if chunk["source"] == source]
                for source in selected}
+    if (sum(len(chunks) for chunks in grouped.values()) > limit
+            and hasattr(searcher, "search_hierarchical")):
+        hits = searcher.search_hierarchical(question, sources=selected, overview=True, k=limit)
+        if hits:
+            return hits
     per_source = max(1, math.ceil(limit / len(grouped)))
     sampled = []
     for chunks in grouped.values():
@@ -961,6 +1182,9 @@ def select_overview_context(searcher, question, sources=None, limit=None):
         for group in sampled:
             if row < len(group) and len(hits) < limit:
                 hits.append(group[row])
+    document_meta = getattr(searcher, "document_meta", {})
+    for hit in hits:
+        hit["meta"]["technical"] = document_meta.get(hit["meta"]["source"], {})
     return hits
 
 
@@ -1125,17 +1349,27 @@ def generate_quiz(searcher, request, sources=None):
             "hits": hits, "t_retrieve": t1 - t0, "t_llm": time.time() - t1}
 
 
+def retrieve_context(searcher, question, history=None, sources=None):
+    """Единый маршрутизатор поиска для веб-интерфейса и оценки качества."""
+    history = history or []
+    retrieval_question = _retrieval_question(question, history)
+    if is_overview_request(question):
+        return select_overview_context(searcher, retrieval_question, sources)
+    if needs_hierarchical_retrieval(question):
+        base_hits = searcher.search_hierarchical(
+            retrieval_question, sources=sources, k=config.HIERARCHICAL_TOP_K)
+        return searcher.expand_context(base_hits, max_chunks=config.HIERARCHICAL_CONTEXT_MAX) \
+            if base_hits else []
+    base_hits = searcher.search(retrieval_question, sources=sources)
+    return searcher.expand_context(base_hits) if base_hits else []
+
+
 def ask(searcher, question, history=None, sources=None):
     if is_quiz_request(question):
         return generate_quiz(searcher, question, sources)
     t0 = time.time()
     history = history or []
-    retrieval_question = _retrieval_question(question, history)
-    if is_overview_request(question):
-        hits = select_overview_context(searcher, retrieval_question, sources)
-    else:
-        base_hits = searcher.search(retrieval_question, sources=sources)
-        hits = searcher.expand_context(base_hits) if base_hits else []
+    hits = retrieve_context(searcher, question, history, sources)
     t1 = time.time()
     structured, evidence_count, pipeline, notice = None, 0, "none", ""
     if not hits:

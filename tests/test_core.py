@@ -6,10 +6,11 @@ from unittest.mock import patch
 
 import config
 from chunking import make_chunks, tokenize
-from ingest import _HTMLText
+from ingest import _HTMLText, extract_technical_metadata
 from rag import (Searcher, _chat_json, _numbers_supported_with_question,
                  _retrieval_question, extract_evidence, is_overview_request, is_quiz_request,
-                 quiz_question_count, select_overview_context, select_quiz_context,
+                 plan_retrieval_queries, quiz_question_count, select_overview_context,
+                 select_quiz_context,
                  validate_generated_answer, validate_quiz, verified_source_fallback)
 from reranker import rerank_hits
 
@@ -32,6 +33,13 @@ class ChunkingTests(unittest.TestCase):
                              max_chars=120, min_chars=40, overlap_chars=20)
         self.assertGreaterEqual(len(chunks[0]["text"]), 40)
 
+    def test_heading_hierarchy_is_preserved(self):
+        text = ("# Глава 1\n" + "Введение " * 12 + "\n"
+                "## Настройка интерфейса\n" + "Команда настройки интерфейса. " * 8)
+        chunks = make_chunks([(1, text)], max_chars=260, min_chars=70, overlap_chars=0)
+        paths = [chunk["section_path"] for chunk in chunks]
+        self.assertIn(["Глава 1", "Настройка интерфейса"], paths)
+
 
 class ExtractionTests(unittest.TestCase):
     def test_html_extraction_ignores_markup(self):
@@ -41,6 +49,14 @@ class ExtractionTests(unittest.TestCase):
         self.assertIn("Раздел", result)
         self.assertIn("Полезный текст", result)
         self.assertNotIn("<b>", result)
+
+    def test_explicit_technical_metadata_is_extracted(self):
+        metadata = extract_technical_metadata(
+            "Cisco_Catalyst.docx",
+            [(1, "Vendor Cisco. Model C9300-24T. IOS XE version 17.9.4.")])
+        self.assertIn("Cisco", metadata["vendors"])
+        self.assertIn("C9300-24T", metadata["models"])
+        self.assertIn("17.9.4", metadata["versions"])
 
 
 class RetrievalTests(unittest.TestCase):
@@ -118,6 +134,48 @@ class RetrievalTests(unittest.TestCase):
 
     def test_preparation_phrase_is_overview_request(self):
         self.assertTrue(is_overview_request("Нужна подготовка к опросу по документу"))
+
+    def test_query_plan_covers_procedure_and_verification(self):
+        queries = plan_retrieval_queries("Как подробно настроить интерфейс E1?")
+        self.assertGreaterEqual(len(queries), 4)
+        self.assertTrue(any("команды" in query for query in queries))
+        self.assertTrue(any("проверка" in query for query in queries))
+
+    def test_hierarchical_search_collects_multiple_sections(self):
+        old_file, old_rerank = config.CHUNKS_FILE, config.RERANK_ENABLED
+        with tempfile.TemporaryDirectory() as td:
+            index = Path(td) / "chunks.json"
+            chunks = [
+                {"id": "e1::0", "source": "E1.md", "page": 1,
+                 "section": "Общие сведения", "section_path": ["E1", "Общие сведения"],
+                 "text": "Интерфейс E1 используется для цифровой передачи данных."},
+                {"id": "e1::1", "source": "E1.md", "page": 2,
+                 "section": "Требования", "section_path": ["E1", "Требования"],
+                 "text": "Для настройки E1 требуется проверить тип линии и сопротивление."},
+                {"id": "e1::2", "source": "E1.md", "page": 3,
+                 "section": "Настройка", "section_path": ["E1", "Настройка"],
+                 "text": "Настройка E1 выполняется последовательными командами интерфейса."},
+                {"id": "e1::3", "source": "E1.md", "page": 4,
+                 "section": "Проверка", "section_path": ["E1", "Проверка"],
+                 "text": "После настройки E1 выполняется проверка состояния и ошибок."},
+                {"id": "e1::4", "source": "E1.md", "page": 5,
+                 "section": "Предупреждения", "section_path": ["E1", "Предупреждения"],
+                 "text": "Перед изменением E1 сохраните конфигурацию для отката."},
+            ]
+            index.write_text(json.dumps({"built": "now", "chunks": chunks}, ensure_ascii=False),
+                             encoding="utf-8")
+            try:
+                config.CHUNKS_FILE = index
+                config.RERANK_ENABLED = False
+                searcher = Searcher(mode="bm25")
+                hits = searcher.search_hierarchical(
+                    "Как подробно настроить интерфейс E1?", sources=["E1.md"], k=8)
+            finally:
+                config.CHUNKS_FILE, config.RERANK_ENABLED = old_file, old_rerank
+        sections = {hit["meta"]["section"] for hit in hits}
+        self.assertIn("Настройка", sections)
+        self.assertIn("Проверка", sections)
+        self.assertGreaterEqual(len(sections), 3)
 
 
 class StructuredJsonTests(unittest.TestCase):

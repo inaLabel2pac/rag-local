@@ -127,6 +127,7 @@ class _Buf:
 
     def reset(self):
         self.lines, self.size, self.page, self.section = [], 0, None, ""
+        self.section_path = []
 
 
 def _tail_for_overlap(text, max_chars):
@@ -140,19 +141,20 @@ def _tail_for_overlap(text, max_chars):
 
 def make_chunks(pages, max_chars=1200, min_chars=200, overlap_chars=0):
     """pages: список (номер_страницы, текст). Режет по главам, статьям и пунктам.
-    Возвращает список словарей {text, page, section}."""
-    chunks, buf, section = [], _Buf(), ""
+    Возвращает список словарей {text, page, section, section_path}."""
+    chunks, buf, section, section_path = [], _Buf(), "", []
 
     def flush(keep_overlap=False):
         text = "\n".join(buf.lines).strip()
-        old_page, old_section = buf.page, buf.section
+        old_page, old_section, old_path = buf.page, buf.section, list(buf.section_path)
         if text:
             prev = chunks[-1] if chunks else None
             if (prev and len(text) < min_chars and prev["section"] == buf.section
                     and len(prev["text"]) + len(text) <= max_chars * 1.3):
                 prev["text"] += "\n" + text
             else:
-                chunks.append({"text": text, "page": buf.page or 0, "section": buf.section})
+                chunks.append({"text": text, "page": buf.page or 0, "section": buf.section,
+                               "section_path": list(buf.section_path)})
         buf.reset()
         if keep_overlap and text:
             tail = _tail_for_overlap(text, overlap_chars)
@@ -160,6 +162,22 @@ def make_chunks(pages, max_chars=1200, min_chars=200, overlap_chars=0):
                 buf.lines = [tail]
                 buf.size = len(tail) + 1
                 buf.page, buf.section = old_page, old_section
+                buf.section_path = old_path
+
+    def update_section(line):
+        nonlocal section, section_path
+        title = line.lstrip("# ")[:160]
+        if line.lstrip().startswith("#"):
+            level = min(len(line) - len(line.lstrip("#")), 6)
+        else:
+            lowered = title.lower()
+            level = 1 if lowered.startswith(("глава", "приложение")) else 2
+        section_path = section_path[:max(level - 1, 0)]
+        while len(section_path) < level - 1:
+            section_path.append("")
+        section_path.append(title)
+        section_path = [item for item in section_path if item]
+        section = title
 
     for page, text in pages:
         for raw in text.splitlines():
@@ -169,9 +187,9 @@ def make_chunks(pages, max_chars=1200, min_chars=200, overlap_chars=0):
             if HEADING_RE.match(line):
                 if buf.size >= min_chars:      # короткие статьи не дробим на микро-фрагменты
                     flush()
-                    section = line.lstrip("# ")[:160]
+                    update_section(line)
                 elif buf.size == 0:
-                    section = line.lstrip("# ")[:160]
+                    update_section(line)
             elif POINT_RE.match(line) and buf.size >= min_chars:
                 flush()
             for piece in split_long(line, max_chars):
@@ -182,6 +200,7 @@ def make_chunks(pages, max_chars=1200, min_chars=200, overlap_chars=0):
                         flush(keep_overlap=True)
                 if buf.page is None:
                     buf.page, buf.section = page, section
+                    buf.section_path = list(section_path)
                 buf.lines.append(piece)
                 buf.size += len(piece) + 1
     flush()
