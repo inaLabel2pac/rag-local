@@ -1,9 +1,15 @@
 """Ядро системы. Этап 1: поиск (searcher). Этап 3: ответ языковой модели (generate)."""
 import json
+import hashlib
+import threading
 import time
+from collections import OrderedDict
 
 import config
 from chunking import BM25, chunks_fingerprint, rrf, tokenize
+from query_router import QueryPlan, route_query
+from pipeline_control import stage
+from runtime_cache import SingleFlightLRU
 
 NOT_FOUND = "В загруженных документах ответа не найдено."
 
@@ -44,11 +50,18 @@ def plan_retrieval_queries(question, overview=False):
     return list(dict.fromkeys(queries))[:config.HIERARCHICAL_MAX_QUERIES]
 
 
+class DenseBackendUnavailable(RuntimeError):
+    """Dense retrieval could not contact/use its local inference backend."""
+
+
 class Searcher:
     """Поиск по фрагментам. Режим bm25 не требует нейросетей, hybrid добавляет поиск по смыслу."""
 
     def __init__(self, mode=None):
         self.mode = mode or config.SEARCH_MODE
+        self.configured_mode = self.mode
+        self.startup_warning = ""
+        self.fact_store_path = config.CHUNKS_FILE.parent / "facts.sqlite3"
         if not config.CHUNKS_FILE.exists():
             raise RuntimeError(f"Индекс не найден. Положи документы в папку {config.DOCS_DIR.name}/ "
                                "и запусти: python ingest.py")
@@ -64,10 +77,29 @@ class Searcher:
                               for item in self.documents}
         self.n_docs = len({c["source"] for c in self.chunks})
         self.bm25 = BM25([tokenize(c["section"] + " " + c["text"]) for c in self.chunks])
+        self._score_cache = OrderedDict()
+        self._score_cache_lock = threading.RLock()
+        self._score_cache_hits = 0
+        self._score_cache_misses = 0
+        self._query_embedding_cache = SingleFlightLRU(config.EMBED_QUERY_CACHE_SIZE)
+        self._answer_cache = OrderedDict()
+        self._answer_cache_hits = 0
+        self._answer_cache_misses = 0
+        self._answer_cache_lock = threading.RLock()
+        self._corpus_cache_id = hashlib.sha256(json.dumps(
+            {"documents": self.documents, "chunks": self.chunks},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
         self._build_section_index()
         self.vectors = self.vector_meta = None
         if self.mode == "hybrid":
-            self._init_vectors()
+            try:
+                self._init_vectors()
+            except RuntimeError as error:
+                if (config.BM25_FALLBACK_ENABLED and "Векторный индекс не найден" in str(error)):
+                    self.mode = "bm25"
+                    self.startup_warning = "Dense-индекс отсутствует; активирован поиск BM25."
+                else:
+                    raise
 
     def _build_section_index(self):
         """Строит лёгкий уровень документа/раздела поверх существующих чанков."""
@@ -92,6 +124,37 @@ class Searcher:
             tokenize(section["source"] + " " + section["title"] + " " + section["text"])
             for section in self.sections
         ])
+
+    def _cached_scores(self, index, tokens):
+        key = (id(index), tuple(tokens))
+        with self._score_cache_lock:
+            if key in self._score_cache:
+                self._score_cache_hits += 1
+                self._score_cache.move_to_end(key)
+                return self._score_cache[key]
+            self._score_cache_misses += 1
+            scores = index.get_scores(tokens)
+            self._score_cache[key] = scores
+            if len(self._score_cache) > 256:
+                self._score_cache.popitem(last=False)
+            return scores
+
+    def score_cache_info(self):
+        with self._score_cache_lock:
+            total = self._score_cache_hits + self._score_cache_misses
+            return {"hits": self._score_cache_hits, "misses": self._score_cache_misses,
+                    "size": len(self._score_cache),
+                    "hit_rate": self._score_cache_hits / total if total else 0.0}
+
+    def answer_cache_info(self):
+        with self._answer_cache_lock:
+            total = self._answer_cache_hits + self._answer_cache_misses
+            return {"hits": self._answer_cache_hits, "misses": self._answer_cache_misses,
+                    "size": len(self._answer_cache),
+                    "hit_rate": self._answer_cache_hits / total if total else 0.0}
+
+    def query_embedding_cache_info(self):
+        return self._query_embedding_cache.info()
 
     def _chunk_hit(self, index, score=0.0, coverage=0.0, **extra):
         chunk = self.chunks[index]
@@ -123,30 +186,73 @@ class Searcher:
             raise RuntimeError("Векторный индекс не совпадает с документами или моделью. Запусти: python ingest.py")
         self.vector_meta, self.vectors = meta, vectors
 
-    def _vector_order(self, question, n, sources=None):
+    def _query_embedding(self, question):
         import numpy as np
         import requests
-        try:
-            response = _session().post(
-                f"{config.OLLAMA_URL}/api/embed",
-                json={"model": config.EMBED_MODEL, "input": question,
-                      "truncate": True, "keep_alive": config.EMBED_QUERY_KEEP_ALIVE,
-                      "options": {"num_gpu": config.EMBED_QUERY_NUM_GPU}},
-                timeout=config.EMBED_TIMEOUT,
-            )
-        except requests.exceptions.ConnectionError as e:
-            raise RuntimeError(f"Ollama не отвечает на {config.OLLAMA_URL}") from e
-        except requests.exceptions.Timeout as e:
-            raise RuntimeError("Ollama не успела построить embedding вопроса") from e
-        if response.status_code != 200:
-            raise RuntimeError(f"Ошибка embeddings Ollama {response.status_code}: {response.text[:300]}")
-        values = response.json().get("embeddings", [])
-        if len(values) != 1:
-            raise RuntimeError("Ollama вернула некорректный embedding вопроса")
-        emb = np.asarray(values[0], dtype=np.float32)
-        if emb.ndim != 1 or emb.shape[0] != self.vectors.shape[1]:
-            raise RuntimeError("Размер embedding вопроса не совпадает с индексом")
-        emb /= max(float(np.linalg.norm(emb)), 1e-12)
+
+        indexed_model = (self.vector_meta or {}).get("model")
+        if indexed_model and indexed_model != config.EMBED_MODEL:
+            raise RuntimeError("Embedding-модель в настройках не совпадает с индексом. Перестрой индекс.")
+
+        # A local /tags check is deliberately retained on cache hits. A replaced
+        # model under the same tag must not silently reuse the old representation.
+        with _session() as session:
+            digest = None
+            try:
+                tags = session.get(f"{config.OLLAMA_URL}/api/tags", timeout=5)
+                if tags.status_code == 200:
+                    for model in tags.json().get("models", []):
+                        if model.get("name") in {config.EMBED_MODEL, config.EMBED_MODEL + ":latest"}:
+                            value = model.get("digest")
+                            if isinstance(value, str) and value:
+                                digest = value
+                                break
+            except (requests.RequestException, ValueError, TypeError, AttributeError):
+                pass  # No trustworthy model identity: do not read/write the cache.
+            expected = (self.vector_meta or {}).get("model_digest")
+            if digest and expected and digest != expected:
+                raise RuntimeError("Digest embedding-модели изменился. Перестрой индекс: python ingest.py")
+
+            def compute():
+                try:
+                    response = session.post(
+                        f"{config.OLLAMA_URL}/api/embed",
+                        json={"model": config.EMBED_MODEL, "input": question,
+                              "truncate": True, "keep_alive": config.EMBED_QUERY_KEEP_ALIVE,
+                              "options": {"num_gpu": config.EMBED_QUERY_NUM_GPU}},
+                        timeout=config.EMBED_TIMEOUT)
+                except requests.exceptions.ConnectionError as error:
+                    raise DenseBackendUnavailable(f"Ollama не отвечает на {config.OLLAMA_URL}") from error
+                except requests.exceptions.Timeout as error:
+                    raise DenseBackendUnavailable("Ollama не успела построить embedding вопроса") from error
+                if response.status_code != 200:
+                    message = f"Ошибка embeddings Ollama {response.status_code}: {response.text[:300]}"
+                    if response.status_code == 404 or response.status_code >= 500:
+                        raise DenseBackendUnavailable(message)
+                    raise RuntimeError(message)
+                try:
+                    values = response.json().get("embeddings", [])
+                    if len(values) != 1:
+                        raise ValueError("expected one vector")
+                    emb = np.asarray(values[0], dtype=np.float32)
+                except (ValueError, TypeError, AttributeError) as error:
+                    raise RuntimeError("Ollama вернула некорректный embedding вопроса") from error
+                if emb.ndim != 1 or emb.shape[0] != self.vectors.shape[1]:
+                    raise RuntimeError("Размер embedding вопроса не совпадает с индексом")
+                norm = float(np.linalg.norm(emb))
+                if not np.isfinite(emb).all() or not np.isfinite(norm) or norm <= 0:
+                    raise RuntimeError("Embedding вопроса содержит нечисловые значения или нулевую норму")
+                return tuple(float(value) for value in emb / norm)
+
+            key = (config.OLLAMA_URL, config.EMBED_MODEL, digest,
+                   self.vectors.shape[1], config.EMBED_QUERY_NUM_GPU, question)
+            values = (self._query_embedding_cache.get_or_compute(
+                key, compute, capacity=config.EMBED_QUERY_CACHE_SIZE) if digest else compute())
+            return np.asarray(values, dtype=np.float32)
+
+    def _vector_order(self, question, n, sources=None):
+        import numpy as np
+        emb = self._query_embedding(question)
         allowed = set(sources or ())
         eligible = np.asarray([i for i, c in enumerate(self.chunks)
                                if not allowed or c["source"] in allowed], dtype=np.int64)
@@ -170,7 +276,7 @@ class Searcher:
         if not eligible:
             return []
         n = min(config.CANDIDATES, len(eligible))
-        scores = self.bm25.get_scores(q_tokens)
+        scores = self._cached_scores(self.bm25, q_tokens)
         order = sorted(eligible, key=scores.__getitem__, reverse=True)
         q_unique = set(q_tokens)
 
@@ -181,21 +287,39 @@ class Searcher:
 
         bm_idx = [i for i in order[:n]
                   if scores[i] >= config.MIN_BM25_SCORE and coverage(i) >= config.MIN_QUERY_COVERAGE]
+        retrieval_warning = self.startup_warning
         if self.mode == "hybrid":
-            vector_idx, best_vector_score = self._vector_order(
-                question, n, list(allowed) if allowed else None)
-            best_bm25 = scores[bm_idx[0]] if bm_idx else 0.0
-            if best_vector_score < config.MIN_VECTOR_SCORE and best_bm25 < config.STRONG_BM25_SCORE:
-                return []
-            ranked = rrf([vector_idx, bm_idx])
+            try:
+                vector_idx, best_vector_score = self._vector_order(
+                    question, n, list(allowed) if allowed else None)
+            except DenseBackendUnavailable as error:
+                if not config.BM25_FALLBACK_ENABLED:
+                    raise
+                retrieval_warning = f"Dense-поиск недоступен ({error}); использован BM25."
+                ranked = bm_idx
+            else:
+                best_bm25 = scores[bm_idx[0]] if bm_idx else 0.0
+                if best_vector_score < config.MIN_VECTOR_SCORE and best_bm25 < config.STRONG_BM25_SCORE:
+                    return []
+                ranked = rrf([vector_idx, bm_idx])
         else:
             ranked = bm_idx
         hits = []
         for i in ranked[:pool_k]:
-            hits.append(self._chunk_hit(i, scores[i], coverage(i)))
+            hit = self._chunk_hit(i, scores[i], coverage(i))
+            if retrieval_warning:
+                hit["retrieval_mode"] = "bm25_fallback"
+                hit["retrieval_warning"] = retrieval_warning
+            hits.append(hit)
         if config.RERANK_ENABLED and len(hits) > 1:
             from reranker import rerank_hits
-            return rerank_hits(question, hits, k)
+            try:
+                return rerank_hits(question, hits, k)
+            except RuntimeError as error:
+                warning = f"Reranker недоступен ({error}); сохранён порядок retrieval."
+                for hit in hits:
+                    hit["reranker_warning"] = warning
+                return hits[:k]
         return hits[:k]
 
     def search_hierarchical(self, question, sources=None, overview=False, k=None):
@@ -223,7 +347,7 @@ class Searcher:
             tokens = tokenize(query)
             if not tokens:
                 continue
-            scores = self.section_bm25.get_scores(tokens)
+            scores = self._cached_scores(self.section_bm25, tokens)
             ranked = sorted(eligible_sections, key=scores.__getitem__, reverse=True)
             for rank, section_index in enumerate(ranked[:config.HIERARCHICAL_SECTION_LIMIT], 1):
                 if scores[section_index] <= 0:
@@ -257,7 +381,7 @@ class Searcher:
             q_tokens = tokenize(query)
             if not q_tokens:
                 continue
-            scores = self.bm25.get_scores(q_tokens)
+            scores = self._cached_scores(self.bm25, q_tokens)
             ranked = sorted(
                 (index for index in eligible_chunks
                  if not selected_set or self.chunk_section.get(index) in selected_set),
@@ -288,6 +412,8 @@ class Searcher:
             if index not in ordered:
                 ordered.append(index)
         hits = []
+        fallback_warning = next((hit.get("retrieval_warning") for hit in anchors
+                                 if hit.get("retrieval_warning")), "")
         for index in ordered[:k]:
             data = candidates[index]
             anchor = data.get("anchor")
@@ -297,6 +423,9 @@ class Searcher:
                 hit = self._chunk_hit(index, data.get("lexical_score", 0.0))
             hit["hierarchical"] = True
             hit["matched_queries"] = data["queries"]
+            if fallback_warning:
+                hit["retrieval_mode"] = "bm25_fallback"
+                hit["retrieval_warning"] = fallback_warning
             hits.append(hit)
         return hits
 
@@ -361,10 +490,19 @@ SYSTEM_PROMPT = (
 
 
 def _session():
-    import requests
-    s = requests.Session()
-    s.trust_env = False  # игнорировать системный прокси (частая причина "не подключается")
-    return s
+    from local_transport import local_session
+    return local_session()
+
+
+def _post_chat(payload):
+    from adaptive_runtime import execute
+    session = _session()
+    try:
+        return execute(payload, session=session)
+    finally:
+        close = getattr(session, "close", None)
+        if close:
+            close()
 
 
 def check_ollama_model(model):
@@ -441,11 +579,10 @@ def generate(question, hits, history=None):
                      + [{"role": "user", "content": user_prompt}]),
         "think": config.LLM_THINK,
         "keep_alive": config.LLM_KEEP_ALIVE,
-        "options": {"temperature": config.LLM_TEMPERATURE, "num_ctx": config.LLM_NUM_CTX,
-                    "num_predict": config.LLM_NUM_PREDICT},
+        "options": config.llm_options(temperature=config.LLM_TEMPERATURE),
     }
     try:
-        r = _session().post(f"{config.OLLAMA_URL}/api/chat", json=payload, timeout=config.LLM_TIMEOUT)
+        r = _post_chat(payload)
     except requests.exceptions.ConnectionError:
         raise RuntimeError(f"Ollama не отвечает на {config.OLLAMA_URL}. Запусти Ollama и проверь: ollama list")
     except requests.exceptions.ReadTimeout:
@@ -499,8 +636,7 @@ def validate_generated_answer(answer, hits):
         if numbers:
             if not refs:
                 continue
-            source_numbers = set(_numbers(_sources_text(refs, hits)))
-            if any(number not in source_numbers for number in numbers):
+            if not _numbers_supported(plain, refs, hits):
                 continue
         lines.append(line)
     cleaned = "\n".join(lines).strip()
@@ -621,12 +757,13 @@ def _chat_json(messages, schema, num_predict=None, num_ctx=None, attempts=None):
         payload = {
             "model": config.LLM_MODEL, "stream": False, "messages": current_messages,
             "format": schema, "think": config.LLM_THINK, "keep_alive": config.LLM_KEEP_ALIVE,
-            "options": {"temperature": 0, "num_ctx": num_ctx or config.LLM_NUM_CTX,
-                        "num_predict": base_predict + attempt * config.JSON_RETRY_EXTRA_TOKENS},
+            "options": config.llm_options(
+                num_ctx=num_ctx or config.LLM_NUM_CTX,
+                num_predict=base_predict + attempt * config.JSON_RETRY_EXTRA_TOKENS,
+                temperature=0),
         }
         try:
-            response = _session().post(f"{config.OLLAMA_URL}/api/chat", json=payload,
-                                       timeout=config.LLM_TIMEOUT)
+            response = _post_chat(payload)
         except requests.exceptions.ConnectionError as e:
             raise RuntimeError(f"Ollama не отвечает на {config.OLLAMA_URL}") from e
         except requests.exceptions.Timeout:
@@ -766,10 +903,19 @@ def extract_evidence(question, hits, history=None):
         overlap = len(claim_tokens & quote_tokens) / max(len(claim_tokens), 1)
         # Если пересказ модели слишком далеко ушёл от цитаты, показываем саму цитату.
         # Так неподтверждённый текст не проходит в итоговый ответ.
-        if (not claim or not _numbers_supported_with_question(claim, [source_id], hits, question)
+        if (not claim or not _same_negation_polarity(claim, quote)
+                or not _numbers_supported_with_question(claim, [source_id], hits, question)
                 or (len(claim_tokens) >= 3 and overlap < 0.35)):
             claim = quote
+        nli_status = "not_requested"
+        if config.NLI_MODEL_DIR and claim != quote:
+            from semantic_verifier import verify_claim
+            nli_result = verify_claim(quote, claim, config.NLI_MODEL_DIR, config.NLI_THRESHOLD)
+            nli_status = nli_result["status"]
+            if nli_status != "entailment":
+                claim = quote
         valid.append({"claim": claim, "quote": quote,
+                      "nli_status": nli_status,
                       "source_id": source_id, "kind": str(item.get("kind", "fact")),
                       "label": str(item.get("label", "")).strip(),
                       "value": str(item.get("value", "")).strip(),
@@ -805,19 +951,169 @@ def _numbers(value):
     return re.findall(r"\d+", str(value))
 
 
+def _dotted_identifiers(value):
+    """Return ordered dotted literals (IP addresses and software version strings)."""
+    import re
+    return {match.group(0).casefold() for match in
+            re.finditer(r"(?<![\w.])\d{1,3}(?:\.\d{1,3}){2,3}(?!\w)(?!\.\d)", str(value))}
+
+
+def _technical_identifiers(value):
+    import re
+    return {match.group(0).casefold() for match in re.finditer(
+        r"(?<!\w)[A-Za-zА-Яа-яЁё]*\d[A-Za-zА-Яа-яЁё0-9]*(?:[-._/][A-Za-zА-Яа-яЁё0-9]+)*(?!\w)",
+        str(value)) if any(char.isalpha() for char in match.group(0))}
+
+
+def _technical_identifiers_supported(text, source_ids, hits, additional_text=""):
+    import re
+    identifiers = _technical_identifiers(text)
+    if not identifiers:
+        return True
+    source_texts = [_sources_text(source_ids, hits), str(additional_text)]
+    for source_id in source_ids:
+        if not 1 <= source_id <= len(hits):
+            continue
+        technical = hits[source_id - 1].get("meta", {}).get("technical", {})
+        for values in technical.values() if isinstance(technical, dict) else ():
+            if isinstance(values, (list, tuple, set)):
+                source_texts.extend(str(value) for value in values)
+    normalized_sources = [_normalize_evidence_text(value) for value in source_texts]
+    for identifier in identifiers:
+        if not any(re.search(rf"(?<![\w.-]){re.escape(identifier)}(?![\w.-])", source)
+                   for source in normalized_sources):
+            return False
+    return True
+
+
+def _conflict_supported(description, source_ids, hits):
+    """Accept only explicit numeric/version conflicts grounded in distinct sources."""
+    source_ids = list(dict.fromkeys(source_id for source_id in source_ids
+                                    if 1 <= source_id <= len(hits)))
+    if len(source_ids) < 2:
+        return False
+    typed_values = _typed_quantities(description)
+    dotted_values = _dotted_identifiers(description)
+    use_bare_numbers = not typed_values and not dotted_values
+    candidates = typed_values | {
+        (value, "__dotted_identifier__") for value in dotted_values
+    }
+    if use_bare_numbers:
+        candidates |= {(value, "__number__") for value in set(_numbers(description))}
+    if len(candidates) < 2:
+        return False
+    source_values = {
+        source_id: (_typed_quantities(hits[source_id - 1]["text"]) | {
+            (value, "__dotted_identifier__")
+            for value in _dotted_identifiers(hits[source_id - 1]["text"])
+        } | ({(value, "__number__") for value in set(_numbers(hits[source_id - 1]["text"]))}
+             if use_bare_numbers else set()))
+        for source_id in source_ids
+    }
+    evidenced = {value: {sid for sid, values in source_values.items() if value in values}
+                 for value in candidates}
+    for left_index, left in enumerate(candidates):
+        for right in list(candidates)[left_index + 1:]:
+            if evidenced[left] and evidenced[right] and any(
+                    left_sid != right_sid for left_sid in evidenced[left]
+                    for right_sid in evidenced[right]):
+                return True
+    return False
+
+
+def _template_ip_supported(text, source_text, question):
+    """Allow a documented numbered-host template only when its value is in the query."""
+    import re
+    answers = re.findall(r"(?<![\w.])(\d{1,3}(?:\.\d{1,3}){3})(?![\w.])", str(text))
+    templates = re.findall(
+        r"(?<![\w.])(\d{1,3}\.\d{1,3})\.(?:№?[A-Za-zА-Яа-яЁё_]+)\.(\d{1,3})(?![\w.])",
+        str(source_text))
+    question_numbers = set(_numbers(question))
+    template_values = set()
+    for answer in answers:
+        parts = answer.split(".")
+        for prefix, suffix in templates:
+            if (parts[0] + "." + parts[1] == prefix and parts[3] == suffix
+                    and parts[2] in question_numbers):
+                template_values.add(answer.casefold())
+    reference = source_text + "\n" + str(question)
+    missing = _dotted_identifiers(text) - _dotted_identifiers(reference)
+    return missing.issubset(template_values)
+
+
+def _same_negation_polarity(claim, evidence):
+    """Conservatively reject a paraphrase that drops or adds explicit negation."""
+    import re
+    pattern = re.compile(r"\b(?:не|нет|ни|без|нельзя|невозможно)\b|отсутств\w*|запрещ\w*",
+                         flags=re.IGNORECASE)
+    return bool(pattern.search(str(claim))) == bool(pattern.search(str(evidence)))
+
+
+_UNIT_PATTERN = (
+    r"Гбит/с|Мбит/с|Кбит/с|кбит/с|бит/с|Gbit/s|Mbit/s|Kbit/s|bit/s|"
+    r"GHz|MHz|kHz|Hz|ghz|mhz|khz|hz|ГГц|МГц|кГц|Гц|"
+    r"мкс|мс|секунд[аыу]?|сек|минут[аыу]?|мин|час[аов]?|ч|"
+    r"кВт|мВт|Вт|кВ|мВ|В|мА|А|kW|MW|mW|W|kV|mV|V|mA|A|"
+    r"ГБ|МБ|КБ|байт/с|байт|GB|MB|KB|B|%|°C|°F"
+)
+_UNIT_ALIASES = {
+    "мгц": "mhz", "ггц": "ghz", "кгц": "khz", "гц": "hz",
+    "gbit/s": "gbit/s", "mbit/s": "mbit/s", "kbit/s": "kbit/s", "bit/s": "bit/s",
+    "мв": "mv", "кв": "kv", "в": "v",
+    "мвт": "mw", "квт": "kw", "вт": "w",
+    "мбит/с": "mbit/s", "гбит/с": "gbit/s", "кбит/с": "kbit/s",
+    "бит/с": "bit/s", "гб": "gb", "мб": "mb", "кб": "kb",
+    "°c": "°c", "°f": "°f",
+}
+
+
+def _typed_quantities(value):
+    """Extract exact number/unit pairs; similar digits do not imply equal units."""
+    import re
+    from decimal import Decimal, InvalidOperation
+
+    pattern = re.compile(rf"(?<!\w)(\d+(?:[.,]\d+)?)\s*({_UNIT_PATTERN})(?!\w)")
+    quantities = set()
+    for number, unit in pattern.findall(str(value)):
+        try:
+            normalized_number = format(Decimal(number.replace(",", ".")).normalize(), "f")
+        except InvalidOperation:
+            normalized_number = number.replace(",", ".")
+        normalized_unit = unit.casefold()
+        quantities.add((normalized_number, _UNIT_ALIASES.get(normalized_unit, normalized_unit)))
+    return quantities
+
+
 def _sources_text(source_ids, hits):
     return "\n".join(hits[i - 1]["text"] for i in source_ids if 1 <= i <= len(hits))
 
 
 def _numbers_supported(text, source_ids, hits):
-    source_numbers = set(_numbers(_sources_text(source_ids, hits)))
-    return all(number in source_numbers for number in _numbers(text))
+    source_text = _sources_text(source_ids, hits)
+    source_numbers = set(_numbers(source_text))
+    if not all(number in source_numbers for number in _numbers(text)):
+        return False
+    if not _dotted_identifiers(text).issubset(_dotted_identifiers(source_text)):
+        return False
+    if not _technical_identifiers_supported(text, source_ids, hits):
+        return False
+    # Do not accept e.g. "50 GHz" when the source only says "50 MHz".
+    return _typed_quantities(text).issubset(_typed_quantities(source_text))
 
 
 def _numbers_supported_with_question(text, source_ids, hits, question):
     """Разрешает безопасную подстановку значения из вопроса в формулу источника."""
-    allowed = set(_numbers(_sources_text(source_ids, hits))) | set(_numbers(question))
-    return all(number in allowed for number in _numbers(text))
+    source_text = _sources_text(source_ids, hits)
+    allowed = set(_numbers(source_text)) | set(_numbers(question))
+    if not all(number in allowed for number in _numbers(text)):
+        return False
+    reference = source_text + "\n" + str(question)
+    if not _technical_identifiers_supported(text, source_ids, hits, additional_text=question):
+        return False
+    if not _dotted_identifiers(text).issubset(_dotted_identifiers(reference)):
+        if not _template_ip_supported(text, source_text, question):
+            return False
+    return _typed_quantities(text).issubset(_typed_quantities(reference))
 
 
 def _valid_source_ids(values, allowed):
@@ -984,7 +1280,8 @@ def compose_structured_answer(question, evidence_pack, hits, history=None):
     for conflict in evidence_pack.get("conflicts", []):
         source_ids = _valid_source_ids(conflict.get("source_ids"), allowed)
         description = str(conflict.get("description", "")).strip()
-        if source_ids and description and _numbers_supported(description, source_ids, hits):
+        if (source_ids and description and _numbers_supported(description, source_ids, hits)
+                and _conflict_supported(description, source_ids, hits)):
             out["warnings"].append({"text": description, "commands": [], "source_ids": source_ids})
     return out
 
@@ -1527,13 +1824,43 @@ def generate_quiz(searcher, request, sources=None):
             "hits": hits, "t_retrieve": t1 - t0, "t_llm": time.time() - t1}
 
 
-def retrieve_context(searcher, question, history=None, sources=None):
+def retrieve_fact_context(searcher, question, sources=None):
+    """Use quote-verified structured candidates only for an unambiguous exact match."""
+    if not isinstance(searcher, Searcher):
+        return []
+    from fact_store import FactStore
+    facts = FactStore(searcher.fact_store_path).search(
+        question, searcher.documents, searcher.chunks, sources=sources, limit=100)
+    if len(facts) >= 100 or len(set(tokenize(question))) < 2:
+        return []
+    relevant = [fact for fact in facts if fact["query_coverage"] >= 0.8]
+    if not relevant or len({fact["quote"] for fact in relevant}) != 1:
+        return []
+    fact = relevant[0]
+    index = searcher.pos.get(fact["chunk_id"])
+    if index is None:
+        return []
+    score = searcher._cached_scores(searcher.bm25, tokenize(question))[index]
+    hit = searcher._chunk_hit(index, score, fact["query_coverage"])
+    hit["fact_evidence"] = relevant
+    return [hit]
+
+
+def retrieve_context(searcher, question, history=None, sources=None, mode="AUTO"):
     """Единый маршрутизатор поиска для веб-интерфейса и оценки качества."""
     history = history or []
     retrieval_question = _retrieval_question(question, history)
+    plan = route_query(question, mode)
     if is_overview_request(question) or is_learning_plan_request(question):
         return select_overview_context(searcher, retrieval_question, sources)
-    if needs_hierarchical_retrieval(question):
+    if plan.mode == "FAST":
+        fact_hits = retrieve_fact_context(searcher, retrieval_question, sources)
+        if fact_hits and extractive_fast_answer(question, fact_hits):
+            return fact_hits
+        base_hits = searcher.search(retrieval_question, k=plan.context_chunks, sources=sources)
+        return searcher.expand_context(base_hits, max_chunks=plan.context_chunks) if base_hits else []
+    if plan.mode == "DEEP" or (plan.requested_mode == "AUTO"
+                                and needs_hierarchical_retrieval(question)):
         base_hits = searcher.search_hierarchical(
             retrieval_question, sources=sources, k=config.HIERARCHICAL_TOP_K)
         return searcher.expand_context(base_hits, max_chunks=config.HIERARCHICAL_CONTEXT_MAX) \
@@ -1542,21 +1869,212 @@ def retrieve_context(searcher, question, history=None, sources=None):
     return searcher.expand_context(base_hits) if base_hits else []
 
 
-def ask(searcher, question, history=None, sources=None):
+def extractive_fast_answer(question, hits):
+    """Return a verbatim sentence for simple fact/quote requests when evidence is strong."""
+    import re
+    normalized = str(question).lower().replace("ё", "е")
+    if not hits or is_overview_request(question) or needs_hierarchical_retrieval(question):
+        return None
+    if any(marker in normalized for marker in ("сравн", "объясни", "почему", "диагност",
+                                                "не работает", "пошаг", "инструкц", "создай тест")):
+        return None
+    intents = ("сколько", "какой", "какая", "каково", "какова", "чему равен",
+               "где указан", "на какой странице", "цитат", "дослов", "точно сказ",
+               "как называется", "назови")
+    if not any(marker in normalized for marker in intents):
+        return None
+    hit = hits[0]
+    if float(hit.get("score", 0) or 0) < config.STRONG_BM25_SCORE:
+        return None
+    query_tokens = set(tokenize(question))
+    if not query_tokens:
+        return None
+    candidates = [part.strip() for part in re.split(r"(?<=[.!?;])\s+|\n+", hit["text"])
+                  if part.strip()]
+    ranked = []
+    for sentence in candidates:
+        sentence_tokens = set(tokenize(sentence))
+        overlap = len(query_tokens & sentence_tokens) / len(query_tokens)
+        ranked.append((overlap, sentence))
+    if not ranked:
+        return None
+    coverage, quote = max(ranked, key=lambda item: item[0])
+    if coverage < 0.5:
+        return None
+    return {
+        "answer_type": "fact", "title": "Дословная выдержка из документа",
+        "direct_answer": {"text": quote, "source_ids": [1], "evidence_quote": quote},
+        "applicability": [], "sections": [], "tables": [], "warnings": [],
+        "missing_information": [], "clarification_question": "",
+    }
+
+
+def _verified_answer_cache_key(searcher, question, history, sources, mode):
+    corpus_id = getattr(searcher, "_corpus_cache_id", None)
+    if not corpus_id or config.VERIFIED_ANSWER_CACHE_SIZE <= 0:
+        return None
+    profile = config.get_runtime_profile()
+    state = {
+        "corpus": corpus_id,
+        "question": str(question),
+        "history": [(str(item.get("role", "")), str(item.get("content", "")))
+                    for item in (history or [])[-6:] if isinstance(item, dict)],
+        "sources": list(sources or []),
+        "query_mode": mode,
+        "search": [getattr(searcher, "mode", ""), config.RERANK_ENABLED,
+                   config.RERANK_MODEL, config.EMBED_MODEL, config.TOP_K, config.MIN_BM25_SCORE,
+                   config.MIN_QUERY_COVERAGE, config.MIN_VECTOR_SCORE,
+                   config.CANDIDATES, config.STRONG_BM25_SCORE, config.BM25_FALLBACK_ENABLED,
+                   config.RERANK_CANDIDATES, config.RERANK_MAX_CHARS,
+                   config.RERANK_SOURCE, config.RERANK_MODEL_FILE, str(config.RERANK_CACHE_DIR),
+                   config.HIERARCHICAL_RETRIEVAL, config.HIERARCHICAL_TOP_K,
+                   config.HIERARCHICAL_CONTEXT_MAX, config.CONTEXT_MAX_CHUNKS],
+        "answer": [config.LLM_MODEL, config.HARDWARE_PROFILE, config.STRUCTURED_ANSWERS,
+                   config.LLM_NUM_CTX, config.LLM_NUM_PREDICT, config.LLM_THINK,
+                   config.JSON_RETRY_ATTEMPTS, config.MAX_EVIDENCE_ITEMS,
+                   config.NLI_MODEL_DIR, config.NLI_THRESHOLD,
+                   config.HARDWARE_ADAPTATION, config.LLM_MODEL_POLICY, config.LLM_MODEL_CANDIDATES,
+                   config.HARDWARE_MEMORY_GUARD, config.HARDWARE_RAM_RESERVE_MB,
+                   config.HARDWARE_VRAM_RESERVE_MB,
+                   profile.name, profile.context_tokens, profile.generation_tokens],
+    }
+    encoded = json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _verified_answer_cache_get(searcher, key):
+    import copy
+    if not key or not hasattr(searcher, "_answer_cache_lock"):
+        return None
+    with searcher._answer_cache_lock:
+        result = searcher._answer_cache.get(key)
+        if result is None:
+            searcher._answer_cache_misses += 1
+            return None
+        searcher._answer_cache_hits += 1
+        searcher._answer_cache.move_to_end(key)
+        cached = copy.deepcopy(result)
+    cached["pipeline"] = "verified-cache"
+    cached["cache_hit"] = True
+    cached["t_retrieve"] = 0.0
+    cached["t_llm"] = 0.0
+    if cached.get("runtime"):
+        cached["runtime"]["served_from_answer_cache"] = True
+    return cached
+
+
+def _verified_answer_cache_put(searcher, key, result, hits):
+    import copy
+    if (not key or not hasattr(searcher, "_answer_cache_lock")
+            or any(hit.get("retrieval_mode") == "bm25_fallback" for hit in hits)
+            or result.get("pipeline") not in {
+                "extractive-fast-path", "evidence+deterministic", "verified-source-fallback"
+            }):
+        return
+    with searcher._answer_cache_lock:
+        searcher._answer_cache[key] = copy.deepcopy(result)
+        searcher._answer_cache.move_to_end(key)
+        while len(searcher._answer_cache) > config.VERIFIED_ANSWER_CACHE_SIZE:
+            searcher._answer_cache.popitem(last=False)
+
+
+def _visual_fields(structured, evidence_count):
+    if not structured:
+        return {"visual_answer": None, "visual_html": ""}
+    try:
+        from visual_answers import from_structured_answer, render_visual_answer
+        visual = from_structured_answer(structured, evidence_count)
+        return {"visual_answer": visual,
+                "visual_html": render_visual_answer(visual, evidence_count) if visual else ""}
+    except (TypeError, ValueError, KeyError):
+        # Preserve the established renderer if a legacy payload fails the new schema.
+        return {"visual_answer": None, "visual_html": ""}
+
+
+def _runtime_fields(result):
+    from adaptive_runtime import request_report
+    report = request_report()
+    result["runtime"] = report
+    if report:
+        notices = [result.get("notice", ""), *report.get("warnings", [])]
+        if report.get("error"):
+            notices.append("Аппаратная адаптация: " + report["error"])
+        result["notice"] = " · ".join(dict.fromkeys(value for value in notices if value))
+    return result
+
+
+def ask(searcher, question, history=None, sources=None, mode="AUTO", control=None):
+    from adaptive_runtime import reset_request_report
+    reset_request_report()
+    stage(control, "analysis")
     if is_learning_plan_request(question):
-        return generate_learning_plan(searcher, question, sources)
+        stage(control, "learning_plan")
+        result = generate_learning_plan(searcher, question, sources)
+        stage(control, "complete")
+        return _runtime_fields(result)
     if is_quiz_request(question):
-        return generate_quiz(searcher, question, sources)
-    t0 = time.time()
+        stage(control, "quiz")
+        result = generate_quiz(searcher, question, sources)
+        stage(control, "complete")
+        return _runtime_fields(result)
     history = history or []
-    hits = retrieve_context(searcher, question, history, sources)
+    plan = route_query(question, mode)
+    cache_key = _verified_answer_cache_key(
+        searcher, question, history, sources, (plan.requested_mode, plan.mode))
+    cached = _verified_answer_cache_get(searcher, cache_key)
+    if cached:
+        stage(control, "complete")
+        return cached
+    t0 = time.time()
+    stage(control, "retrieval")
+    hits = retrieve_context(searcher, question, history, sources, mode=plan.mode)
+    from applicability import select_applicable
+    hits, scope_clarification = select_applicable(question, hits, plan.intent)
+    stage(control, "extractive_verification")
     t1 = time.time()
-    structured, evidence_count, pipeline, notice = None, 0, "none", ""
+    fast_answer = extractive_fast_answer(question, hits) if plan.allow_extractive and not scope_clarification else None
+    if plan.mode == "FAST" and not fast_answer and not scope_clarification:
+        stage(control, "retrieval_escalation")
+        hits = retrieve_context(searcher, question, history, sources, mode="BALANCED")
+        hits, scope_clarification = select_applicable(question, hits, plan.intent)
+        stage(control, "extractive_verification")
+        t1 = time.time()
+        plan = QueryPlan(plan.requested_mode, "BALANCED", plan.intent,
+                         "FAST не дал достаточных доказательств; выполнена эскалация.", 6, False)
+    if scope_clarification:
+        stage(control, "visualization")
+        result = {"answer": structured_to_markdown(scope_clarification), "structured": scope_clarification,
+                  "used_source_ids": [], "evidence_count": 0, "pipeline": "applicability-clarification",
+                  "notice": "Применимость не выводится из сходства названий или отсутствующих метаданных.",
+                  "query_plan": plan.to_dict(), "hits": hits, "t_retrieve": t1 - t0, "t_llm": 0.0}
+        result.update(_visual_fields(scope_clarification, len(hits)))
+        stage(control, "complete")
+        return result
+    if fast_answer:
+        warnings = list(dict.fromkeys(hit.get(key) for hit in hits
+                                      for key in ("retrieval_warning", "reranker_warning")
+                                      if hit.get(key)))
+        result = {"answer": structured_to_markdown(fast_answer), "structured": fast_answer,
+                  "used_source_ids": [1], "evidence_count": 1,
+                  "pipeline": "extractive-fast-path", "notice": " · ".join(warnings),
+                  "query_plan": plan.to_dict(), "hits": hits,
+                  "t_retrieve": t1 - t0, "t_llm": 0.0}
+        stage(control, "visualization")
+        result.update(_visual_fields(fast_answer, len(hits)))
+        stage(control, "complete")
+        _verified_answer_cache_put(searcher, cache_key, result, hits)
+        return result
+    warnings = list(dict.fromkeys(
+        hit.get(key) for hit in hits for key in ("retrieval_warning", "reranker_warning")
+        if hit.get(key)))
+    structured, evidence_count, pipeline, notice = None, 0, "none", " · ".join(warnings)
     if not hits:
         answer = NOT_FOUND
     elif config.STRUCTURED_ANSWERS:
         try:
+            stage(control, "evidence_extraction")
             evidence = extract_evidence(question, hits, history)
+            stage(control, "composition_verification")
             evidence_count = len(evidence.get("evidence", []))
             structured = compose_structured_answer(question, evidence, hits, history)
             answer = structured_to_markdown(structured) if structured else NOT_FOUND
@@ -1569,14 +2087,22 @@ def ask(searcher, question, history=None, sources=None):
                 answer = structured_to_markdown(structured) if structured else NOT_FOUND
                 evidence_count = min(len(hits), 6)
                 pipeline = "verified-source-fallback"
-                notice = "Структурирование не завершилось; показаны дословные выдержки без обобщения."
+                notice = " · ".join(filter(None, [notice,
+                    "Структурирование не завершилось; показаны дословные выдержки без обобщения."]))
             else:
                 answer = generate(question, hits, history)
                 pipeline = "fallback"
     else:
+        stage(control, "generation")
         answer = generate(question, hits, history)
         pipeline = "direct"
-    return {"answer": answer, "structured": structured,
-            "used_source_ids": structured_source_ids(structured), "evidence_count": evidence_count,
-            "pipeline": pipeline, "notice": notice, "hits": hits,
-            "t_retrieve": t1 - t0, "t_llm": time.time() - t1}
+    result = {"answer": answer, "structured": structured,
+              "used_source_ids": structured_source_ids(structured), "evidence_count": evidence_count,
+              "pipeline": pipeline, "notice": notice, "query_plan": plan.to_dict(), "hits": hits,
+              "t_retrieve": t1 - t0, "t_llm": time.time() - t1}
+    stage(control, "visualization")
+    result.update(_visual_fields(structured, len(hits)))
+    _runtime_fields(result)
+    stage(control, "complete")
+    _verified_answer_cache_put(searcher, cache_key, result, hits)
+    return result

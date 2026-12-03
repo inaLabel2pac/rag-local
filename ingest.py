@@ -16,6 +16,7 @@ import config
 from chunking import chunks_fingerprint, make_chunks
 
 EXTS = set(config.ALLOWED_EXTENSIONS)
+INGEST_PIPELINE_VERSION = 1
 
 _VENDOR_NAMES = ("Cisco", "Huawei", "Juniper", "MikroTik", "Zyxel", "Eltex",
                  "D-Link", "Aruba", "Fortinet", "HPE", "Nokia")
@@ -198,37 +199,12 @@ def build_vectors(chunks):
         raise RuntimeError(f"Для hybrid-режима нужны numpy и requests ({e})") from e
     texts = [(f"{c['section']}\n{c['text']}" if c["section"] and c["section"] not in c["text"][:200]
               else c["text"]) for c in chunks]
-    session = requests.Session()
-    session.trust_env = False
-    vectors = []
-    print(f"Считаю embeddings через Ollama/{config.EMBED_MODEL}: {len(texts)} фрагментов...")
-    for start in range(0, len(texts), config.EMBED_BATCH_SIZE):
-        batch = texts[start:start + config.EMBED_BATCH_SIZE]
-        is_last = start + config.EMBED_BATCH_SIZE >= len(texts)
-        options = ({"num_gpu": config.EMBED_INDEX_NUM_GPU}
-                   if config.EMBED_INDEX_NUM_GPU is not None else {})
-        try:
-            response = session.post(
-                f"{config.OLLAMA_URL}/api/embed",
-                json={"model": config.EMBED_MODEL, "input": batch,
-                      "truncate": True,
-                      "keep_alive": 0 if is_last else config.EMBED_INDEX_KEEP_ALIVE,
-                      "options": options},
-                timeout=config.EMBED_TIMEOUT,
-            )
-        except requests.exceptions.ConnectionError as e:
-            raise RuntimeError(f"Ollama не отвечает на {config.OLLAMA_URL}") from e
-        except requests.exceptions.Timeout as e:
-            raise RuntimeError("Ollama не успела построить embeddings") from e
-        if response.status_code != 200:
-            message = response.text[:300]
-            if response.status_code == 404:
-                message += f"; установи модель: ollama pull {config.EMBED_MODEL}"
-            raise RuntimeError(f"Ошибка embeddings Ollama {response.status_code}: {message}")
-        part = response.json().get("embeddings", [])
-        if len(part) != len(batch):
-            raise RuntimeError("Ollama вернула неверное количество embeddings")
-        vectors.extend(part)
+    from local_transport import local_session
+    from embedding_cache import embed_texts
+    with local_session() as session:
+        vectors, cache_info = embed_texts(
+            texts, session, config.INDEX_DIR / "embedding-cache.sqlite3", config)
+    print(f"Embeddings: переиспользовано {cache_info['reused']}, вычислено {cache_info['computed']}.")
     matrix = np.asarray(vectors, dtype=np.float32)
     if matrix.ndim != 2 or matrix.shape[0] != len(chunks):
         raise RuntimeError("Некорректная матрица embeddings")
@@ -241,6 +217,7 @@ def build_vectors(chunks):
         np.save(f, matrix, allow_pickle=False)
         vector_temp = f.name
     meta = {"schema": 1, "model": config.EMBED_MODEL, "count": len(chunks),
+            "model_digest": cache_info["model_digest"],
             "dimension": int(matrix.shape[1]), "fingerprint": chunks_fingerprint(chunks)}
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=config.INDEX_DIR,
                                      prefix="vectors-meta-", suffix=".tmp", delete=False) as f:
@@ -261,6 +238,18 @@ def _file_meta(path, rel):
             "mtime": int(stat.st_mtime)}
 
 
+def _ingest_signature():
+    return {
+        "pipeline_version": INGEST_PIPELINE_VERSION,
+        "chunk_max_chars": config.CHUNK_MAX_CHARS,
+        "chunk_min_chars": config.CHUNK_MIN_CHARS,
+        "chunk_overlap_chars": config.CHUNK_OVERLAP_CHARS,
+        "ocr_enabled": config.OCR_ENABLED,
+        "ocr_lang": config.OCR_LANG,
+        "ocr_dpi": config.OCR_DPI,
+    }
+
+
 def build_index(progress=print):
     """Строит индекс и возвращает сводку. Подходит для CLI и веб-интерфейса."""
     files = sorted(p for p in config.DOCS_DIR.rglob("*") if p.suffix.lower() in EXTS)
@@ -269,8 +258,48 @@ def build_index(progress=print):
         raise RuntimeError(f"В папке {config.DOCS_DIR} нет поддерживаемых документов")
 
     chunks, skipped, documents = [], [], []
+    previous_by_source = {}
+    signature = _ingest_signature()
+    previous_signature = None
+    try:
+        previous = json.loads(config.CHUNKS_FILE.read_text(encoding="utf-8"))
+        if not isinstance(previous, dict):
+            raise ValueError("Некорректный прежний индекс")
+        previous_signature = previous.get("ingest_signature")
+        for document in previous.get("documents", []):
+            if isinstance(document, dict) and isinstance(document.get("source"), str):
+                previous_by_source[document["source"]] = document
+        previous_chunks = previous.get("chunks", [])
+        if not isinstance(previous_chunks, list):
+            previous_chunks = []
+    except (OSError, ValueError, TypeError):
+        previous_chunks = []
+    chunks_by_source = {}
+    for chunk in previous_chunks:
+        if isinstance(chunk, dict) and isinstance(chunk.get("source"), str):
+            chunks_by_source.setdefault(chunk["source"], []).append(chunk)
+
     for path in files:
         rel = str(path.relative_to(config.DOCS_DIR)).replace("\\", "/")
+        current_meta = _file_meta(path, rel)
+        old_meta = previous_by_source.get(rel, {})
+        old_chunks = chunks_by_source.get(rel, [])
+        reusable_chunks = bool(old_chunks) and all(
+            chunk.get("source") == rel and isinstance(chunk.get("id"), str)
+            and isinstance(chunk.get("text"), str) and isinstance(chunk.get("section"), str)
+            and isinstance(chunk.get("page"), int) and not isinstance(chunk.get("page"), bool)
+            and isinstance(chunk.get("section_path", []), list)
+            for chunk in old_chunks
+        )
+        if (previous_signature == signature
+                and old_meta.get("sha256") == current_meta["sha256"] and reusable_chunks):
+            chunks.extend(old_chunks)
+            meta = {**old_meta, **current_meta,
+                    "pages": old_meta.get("pages", 0), "chunks": len(old_chunks),
+                    "technical": old_meta.get("technical", {})}
+            documents.append(meta)
+            progress(f"[БЕЗ ИЗМЕНЕНИЙ] {rel}: переиспользовано {len(old_chunks)} фрагментов")
+            continue
         try:
             pages = read_any(path)
         except Exception as e:
@@ -291,7 +320,7 @@ def build_index(progress=print):
                            "section": ch["section"],
                            "section_path": ch.get("section_path", [ch["section"]] if ch["section"] else []),
                            "text": ch["text"]})
-        meta = _file_meta(path, rel)
+        meta = current_meta
         meta.update({"pages": len(pages), "chunks": len(parts), "technical": technical})
         documents.append(meta)
         progress(f"[OK] {rel}: {len(pages)} стр., {len(parts)} фрагментов")
@@ -301,22 +330,29 @@ def build_index(progress=print):
 
     config.INDEX_DIR.mkdir(parents=True, exist_ok=True)
     data = {"schema": 3, "built": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "mode": config.SEARCH_MODE, "documents": documents, "skipped": skipped, "chunks": chunks}
+            "mode": config.SEARCH_MODE, "ingest_signature": signature,
+            "documents": documents, "skipped": skipped, "chunks": chunks}
     # Атомарная замена: работающий поиск никогда не увидит наполовину записанный JSON.
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=config.INDEX_DIR,
                                      prefix="chunks-", suffix=".tmp", delete=False) as f:
         json.dump(data, f, ensure_ascii=False)
         temp_name = f.name
-    os.replace(temp_name, config.CHUNKS_FILE)
     n_docs = len({c["source"] for c in chunks})
     progress(f"Готово: {len(chunks)} фрагментов из {n_docs} документов -> {config.CHUNKS_FILE}")
     if skipped:
         progress(f"Пропущено файлов: {len(skipped)}")
 
     if config.SEARCH_MODE == "hybrid":
-        build_vectors(chunks)
+        try:
+            build_vectors(chunks)
+        except Exception:
+            Path(temp_name).unlink(missing_ok=True)
+            raise
+    os.replace(temp_name, config.CHUNKS_FILE)
+    from fact_store import FactStore
+    fact_count = FactStore(config.CHUNKS_FILE.parent / "facts.sqlite3").replace(documents, chunks)
     return {"documents": n_docs, "chunks": len(chunks), "skipped": skipped,
-            "built": data["built"]}
+            "built": data["built"], "facts": fact_count}
 
 
 def main():

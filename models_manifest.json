@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "status": "not_prepared",
+  "models": [
+    {"role": "generation", "configured_name": "qwen3:8b", "validation": "not_tested"},
+    {"role": "embedding", "configured_name": "embeddinggemma", "validation": "not_tested"},
+    {"role": "reranker", "configured_name": "local/bge-reranker-v2-m3-int8", "validation": "not_tested"}
+  ],
+  "artifacts": []
+}

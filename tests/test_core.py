@@ -7,8 +7,10 @@ from unittest.mock import patch
 import config
 from chunking import make_chunks, tokenize
 from ingest import _HTMLText, extract_technical_metadata
-from rag import (Searcher, _chat_json, _numbers_supported_with_question,
-                 _retrieval_question, extract_evidence, is_learning_plan_request,
+from rag import (DenseBackendUnavailable, Searcher, _chat_json, _conflict_supported,
+                 _numbers_supported_with_question,
+                 _numbers_supported, _retrieval_question, _same_negation_polarity,
+                 ask, extract_evidence, extractive_fast_answer, is_learning_plan_request,
                  is_overview_request, is_quiz_request,
                  plan_retrieval_queries, quiz_question_count, select_overview_context,
                  select_quiz_context,
@@ -29,6 +31,11 @@ class ChunkingTests(unittest.TestCase):
 
     def test_russian_tokenization_normalizes_forms(self):
         self.assertIn("отпуск", tokenize("Оформление отпуска и отпуском"))
+
+    def test_tokenization_preserves_negations(self):
+        tokens = tokenize("Не отключайте резервный канал; ни при каких условиях")
+        self.assertIn("не", tokens)
+        self.assertIn("ни", tokens)
 
     def test_short_intro_is_not_left_as_micro_chunk(self):
         chunks = make_chunks([(1, "Краткий заголовок\n" + "параметр " * 35)],
@@ -62,6 +69,102 @@ class ExtractionTests(unittest.TestCase):
 
 
 class RetrievalTests(unittest.TestCase):
+    def test_verified_answer_cache_skips_retrieval_and_is_corpus_scoped(self):
+        old_file, old_rerank = config.CHUNKS_FILE, config.RERANK_ENABLED
+        with tempfile.TemporaryDirectory() as td:
+            index = Path(td) / "chunks.json"
+            index.write_text(json.dumps({"built": "test", "chunks": [
+                {"id": "radio::0", "source": "radio.txt", "page": 2, "section": "Канал",
+                 "section_path": ["Канал"],
+                 "text": "Частота резервного канала составляет 50 МГц."},
+            ]}, ensure_ascii=False), encoding="utf-8")
+            try:
+                config.CHUNKS_FILE = index
+                config.RERANK_ENABLED = False
+                searcher = Searcher(mode="bm25")
+                question = "Какая частота резервного канала?"
+                hit = {"id": "radio::0", "text": "Частота резервного канала составляет 50 МГц.",
+                       "score": 8.0, "meta": {"source": "radio.txt", "page": 2, "section": "Канал"}}
+                with patch("rag.retrieve_context", return_value=[hit]):
+                    first = ask(searcher, question)
+                with patch("rag.retrieve_context", side_effect=AssertionError("cache should skip retrieval")):
+                    second = ask(searcher, question)
+                info = searcher.answer_cache_info()
+            finally:
+                config.CHUNKS_FILE, config.RERANK_ENABLED = old_file, old_rerank
+        self.assertEqual(first["pipeline"], "extractive-fast-path")
+        self.assertEqual(second["pipeline"], "verified-cache")
+        self.assertEqual(first["answer"], second["answer"])
+        self.assertEqual(info["hits"], 1)
+        self.assertEqual(first["query_plan"]["mode"], "FAST")
+
+    def test_bm25_score_cache_is_bounded_per_searcher_and_reuses_queries(self):
+        old_file, old_rerank = config.CHUNKS_FILE, config.RERANK_ENABLED
+        with tempfile.TemporaryDirectory() as td:
+            index = Path(td) / "chunks.json"
+            index.write_text(json.dumps({"built": "test", "chunks": [
+                {"id": "a::0", "source": "a.txt", "page": 1, "section": "",
+                 "text": "Частота резервного канала составляет 50 МГц."},
+            ]}, ensure_ascii=False), encoding="utf-8")
+            try:
+                config.CHUNKS_FILE = index
+                config.RERANK_ENABLED = False
+                searcher = Searcher(mode="bm25")
+                searcher.search("частота резервного канала")
+                searcher.search("частота резервного канала")
+                info = searcher.score_cache_info()
+            finally:
+                config.CHUNKS_FILE, config.RERANK_ENABLED = old_file, old_rerank
+        self.assertEqual(info["hits"], 1)
+        self.assertEqual(info["misses"], 1)
+        self.assertEqual(info["size"], 1)
+
+    def test_extractive_fast_path_requires_a_high_confidence_simple_fact(self):
+        hit = {"id": "radio::0", "text": "Частота резервного канала составляет 50 МГц.",
+               "score": 8.0, "meta": {"source": "radio.txt", "page": 2, "section": "Канал"}}
+        result = extractive_fast_answer("Какая частота резервного канала?", [hit])
+        self.assertIsNotNone(result)
+        self.assertEqual(result["direct_answer"]["text"], hit["text"])
+        self.assertIsNone(extractive_fast_answer("Как настроить резервный канал?", [hit]))
+        self.assertIsNone(extractive_fast_answer(
+            "Какая частота резервного канала?", [{**hit, "score": 0.1}]))
+
+    def test_fast_path_skips_generation_for_verified_quote(self):
+        hit = {"id": "radio::0", "text": "Частота резервного канала составляет 50 МГц.",
+               "score": 8.0, "meta": {"source": "radio.txt", "page": 2, "section": "Канал"}}
+        with patch("rag.retrieve_context", return_value=[hit]), \
+             patch("rag.extract_evidence", side_effect=AssertionError("LLM must not be called")):
+            result = ask(object(), "Какая частота резервного канала?")
+        self.assertEqual(result["pipeline"], "extractive-fast-path")
+        self.assertEqual(result["t_llm"], 0.0)
+        self.assertIn("50 МГц", result["answer"])
+
+    def test_hybrid_search_falls_back_to_bm25_when_ollama_is_unavailable(self):
+        old_file = config.CHUNKS_FILE
+        old_rerank = config.RERANK_ENABLED
+        with tempfile.TemporaryDirectory() as td:
+            index = Path(td) / "chunks.json"
+            index.write_text(json.dumps({"built": "test", "chunks": [
+                {"id": "a::0", "source": "a.txt", "page": 1, "section": "",
+                 "text": "Частота резервного канала составляет 50 МГц."},
+                {"id": "b::0", "source": "b.txt", "page": 1, "section": "",
+                 "text": "Описание настройки основного маршрутизатора."},
+            ]}, ensure_ascii=False), encoding="utf-8")
+            try:
+                config.CHUNKS_FILE = index
+                config.RERANK_ENABLED = False
+                searcher = Searcher(mode="bm25")
+                searcher.mode = "hybrid"
+                with patch.object(searcher, "_vector_order",
+                                  side_effect=DenseBackendUnavailable("Ollama offline")):
+                    hits = searcher.search("частота резервного канала", k=3)
+            finally:
+                config.CHUNKS_FILE = old_file
+                config.RERANK_ENABLED = old_rerank
+        self.assertTrue(hits)
+        self.assertEqual(hits[0]["retrieval_mode"], "bm25_fallback")
+        self.assertIn("Ollama offline", hits[0]["retrieval_warning"])
+
     def test_source_filter(self):
         old_file = config.CHUNKS_FILE
         with tempfile.TemporaryDirectory() as td:
@@ -101,6 +204,17 @@ class RetrievalTests(unittest.TestCase):
         self.assertIn("show e1 status", cleaned)
         self.assertNotIn("bad invented", cleaned)
 
+    def test_generated_answer_validator_rejects_wrong_unit_and_reordered_ip(self):
+        hits = [{"text": "Частота 50 МГц. Адрес 192.168.1.10.",
+                 "meta": {"source": "network.txt", "page": 1, "section": ""}}]
+        answer = ("Частота 50 ГГц [1].\n"
+                  "Адрес 192.168.10.1 [1].\n"
+                  "Частота 50 МГц [1].")
+        cleaned = validate_generated_answer(answer, hits)
+        self.assertIn("50 МГц", cleaned)
+        self.assertNotIn("50 ГГц", cleaned)
+        self.assertNotIn("192.168.10.1", cleaned)
+
     def test_cross_encoder_reranker_reorders_candidates(self):
         class FakeModel:
             def rerank(self, _question, _passages):
@@ -120,6 +234,49 @@ class RetrievalTests(unittest.TestCase):
             "Для РМ 5 адрес 192.168.5.10", [1], hits, "Настрой рабочее место № 5"))
         self.assertFalse(_numbers_supported_with_question(
             "Шлюз 192.168.4.10", [1], hits, "Настрой рабочее место № 5"))
+
+    def test_numeric_verification_distinguishes_units(self):
+        hits = [{"text": "Частота составляет 50 МГц.",
+                 "meta": {"source": "radio.txt", "page": 1, "section": ""}}]
+        self.assertTrue(_numbers_supported_with_question(
+            "Частота составляет 50 MHz", [1], hits, "Какова частота?"))
+        self.assertFalse(_numbers_supported_with_question(
+            "Частота составляет 50 ГГц", [1], hits, "Какова частота?"))
+
+    def test_decimal_values_and_units_are_checked_together(self):
+        hits = [{"text": "Напряжение равно 12,5 В.",
+                 "meta": {"source": "power.txt", "page": 1, "section": ""}}]
+        self.assertTrue(_numbers_supported_with_question("Напряжение 12.5 В", [1], hits, ""))
+        self.assertFalse(_numbers_supported_with_question("Напряжение 12.5 кВ", [1], hits, ""))
+
+    def test_ip_and_software_version_components_are_order_sensitive(self):
+        hits = [{"text": "Адрес 192.168.1.10; версия ПО 17.9.4.",
+                 "meta": {"source": "network.txt", "page": 1, "section": ""}}]
+        self.assertTrue(_numbers_supported("192.168.1.10 и 17.9.4", [1], hits))
+        self.assertFalse(_numbers_supported("192.168.10.1", [1], hits))
+        self.assertFalse(_numbers_supported("версия 17.4.9", [1], hits))
+
+    def test_equipment_model_suffix_must_match_source(self):
+        hits = [{"text": "Модель устройства C9300-24T поддерживается.",
+                 "meta": {"source": "switch.txt", "page": 1, "section": "",
+                          "technical": {"models": ["C9300-24T"]}}}]
+        self.assertTrue(_numbers_supported("Для C9300-24T", [1], hits))
+        self.assertFalse(_numbers_supported("Для C9300-24X", [1], hits))
+
+    def test_claim_cannot_drop_or_invent_explicit_negation(self):
+        self.assertFalse(_same_negation_polarity("Канал работает", "Канал не работает"))
+        self.assertFalse(_same_negation_polarity("Доступ запрещён", "Доступ разрешён"))
+        self.assertTrue(_same_negation_polarity("Канал не работает", "Канал не работает"))
+
+    def test_conflict_requires_distinct_source_values(self):
+        hits = [
+            {"text": "Версия ПО 17.9.4.", "meta": {"source": "a.txt"}},
+            {"text": "Версия ПО 17.9.5.", "meta": {"source": "b.txt"}},
+        ]
+        self.assertTrue(_conflict_supported("Разные версии: 17.9.4 и 17.9.5.", [1, 2], hits))
+        self.assertFalse(_conflict_supported("Документы содержат разные настройки.", [1, 2], hits))
+        self.assertFalse(_conflict_supported("Разные версии: 17.9.4 и 17.9.5.", [1], hits))
+        self.assertFalse(_conflict_supported("Версии 17.9.4 и 17.9.8.", [1, 2], hits))
 
     def test_full_information_request_covers_entire_named_document(self):
         searcher = object.__new__(Searcher)
@@ -203,7 +360,7 @@ class StructuredJsonTests(unittest.TestCase):
                 return self.responses.pop(0)
 
         session = Session()
-        with patch("rag._session", return_value=session):
+        with patch("rag._session", return_value=session), patch.object(config, "HARDWARE_ADAPTATION", False):
             result = _chat_json([{"role": "user", "content": "Запрос"}],
                                 {"type": "object"}, num_predict=100, attempts=2)
         self.assertEqual(result, {"ok": True})
@@ -221,6 +378,18 @@ class StructuredJsonTests(unittest.TestCase):
         self.assertEqual(data["direct_answer"]["text"], source)
         self.assertEqual(data["direct_answer"]["evidence_quote"], source)
         self.assertEqual(data["direct_answer"]["source_ids"], [1])
+
+    def test_evidence_paraphrase_that_flips_negation_falls_back_to_quote(self):
+        quote = "Резервный канал не подключён к основной линии."
+        hits = [{"text": quote,
+                 "meta": {"source": "network.txt", "page": 1, "section": "Связь"}}]
+        raw = {"evidence": [{"claim": "Резервный канал подключён к основной линии.",
+                             "quote": quote, "source_id": 1, "kind": "fact",
+                             "label": "", "value": "", "command": ""}],
+               "missing_information": [], "conflicts": []}
+        with patch("rag._chat_json", return_value=raw):
+            result = extract_evidence("Подключён ли резервный канал?", hits)
+        self.assertEqual(result["evidence"][0]["claim"], quote)
 
     def test_overview_supplements_uncovered_chunks_with_exact_quotes(self):
         texts = [

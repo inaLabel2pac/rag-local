@@ -1,6 +1,7 @@
 """Настройки системы. Меняй только этот файл."""
 import os
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 # Консоль Windows: выводить русский текст без ошибок кодировки
@@ -32,6 +33,8 @@ VECTOR_META_FILE = INDEX_DIR / "vectors.json"
 # "bm25"   - поиск по словам. Нейросети не нужны, работает на любом ПК.
 # "hybrid" - BM25 + embeddings через локальную Ollama, объединение результатов по RRF.
 SEARCH_MODE = "hybrid"
+BM25_FALLBACK_ENABLED = True
+VERIFIED_ANSWER_CACHE_SIZE = 128
 
 CHUNK_MAX_CHARS = 1200   # максимальный размер фрагмента
 CHUNK_MIN_CHARS = 200    # слишком короткие фрагменты склеиваются
@@ -65,6 +68,7 @@ RERANK_MODEL_FILE = "onnx/model_quantized.onnx"
 RERANK_CACHE_DIR = BASE / "models" / "fastembed"
 RERANK_THREADS = 6
 RERANK_MAX_CHARS = 1800
+RERANK_SCORE_CACHE_SIZE = 512  # число пар «вопрос–passage»; 0 отключает хранение
 
 # Hybrid использует небольшую мультиязычную embedding-модель через локальную Ollama.
 # Для установки: ollama pull embeddinggemma
@@ -77,11 +81,20 @@ EMBED_QUERY_KEEP_ALIVE = 0       # после поиска освобождае�
 # вопроса считаем на CPU, чтобы не вытеснять Qwen из 8 ГБ видеопамяти.
 EMBED_INDEX_NUM_GPU = None
 EMBED_QUERY_NUM_GPU = 0
+EMBED_QUERY_CACHE_SIZE = 128  # число embeddings запросов в памяти одного Searcher
 
 # ---------------- Языковая модель ----------------
 USE_LLM = True
+HARDWARE_PROFILE = os.environ.get("RAG_HARDWARE_PROFILE", "AUTO").upper()
 OLLAMA_URL = "http://127.0.0.1:11434"
 LLM_MODEL = "qwen3:8b"
+HARDWARE_ADAPTATION = True
+LLM_MODEL_POLICY = os.environ.get("RAG_MODEL_POLICY", "AUTO").upper()  # AUTO / FIXED
+LLM_MODEL_CANDIDATES = ("qwen3:1.7b", "qwen3:4b", "qwen3:8b")
+HARDWARE_MEMORY_GUARD = True
+HARDWARE_RAM_RESERVE_MB = 2048
+HARDWARE_VRAM_RESERVE_MB = 512
+HARDWARE_BENCHMARK_FILE = INDEX_DIR / "hardware-benchmark.json"
 LLM_TEMPERATURE = 0.1
 LLM_NUM_CTX = 4096
 LLM_NUM_PREDICT = 900
@@ -92,6 +105,8 @@ LLM_KEEP_ALIVE = "15m"
 STRUCTURED_ANSWERS = True
 ALLOW_UNVERIFIED_FALLBACK = False
 MAX_EVIDENCE_ITEMS = 14
+NLI_MODEL_DIR = os.environ.get("RAG_NLI_MODEL_DIR", "")
+NLI_THRESHOLD = 0.9  # Некалиброванный порог softmax; не вероятность истинности.
 EVIDENCE_NUM_CTX = 8192
 EVIDENCE_NUM_PREDICT = 2000
 JSON_RETRY_ATTEMPTS = 2
@@ -128,3 +143,37 @@ OCR_TIMEOUT = 180
 # Веб-интерфейс слушает только этот компьютер
 WEB_HOST = "127.0.0.1"
 WEB_PORT = 7860
+
+
+@lru_cache(maxsize=1)
+def get_hardware_info():
+    from hardware_detector import detect_hardware
+    return detect_hardware()
+
+
+@lru_cache(maxsize=1)
+def get_runtime_profile():
+    """Detect hardware lazily; importing config never runs hardware probes."""
+    from hardware_profiles import resolve_profile
+    return resolve_profile(HARDWARE_PROFILE, get_hardware_info())
+
+
+def llm_options(num_ctx=None, num_predict=None, temperature=None):
+    """Return bounded Ollama options for the selected profile.
+
+    AUTO uses a conservative profile. CPU profiles explicitly prevent Ollama from
+    offloading layers to an unconfirmed accelerator. No model is downloaded or
+    changed here.
+    """
+    profile = get_runtime_profile()
+    requested_ctx = num_ctx or LLM_NUM_CTX
+    requested_predict = num_predict or LLM_NUM_PREDICT
+    options = {
+        "temperature": LLM_TEMPERATURE if temperature is None else temperature,
+        "num_ctx": min(requested_ctx, profile.context_tokens),
+        "num_predict": min(requested_predict, profile.generation_tokens),
+    }
+    if profile.name.startswith("CPU_"):
+        options["num_gpu"] = 0
+        options["num_thread"] = profile.cpu_threads
+    return options
