@@ -62,3 +62,12 @@ def route_query(question, requested_mode="AUTO"):
     context_chunks = {"FAST": 3, "BALANCED": 6, "DEEP": 14}[mode]
     return QueryPlan(requested, mode, intent, reason, context_chunks,
                      allow_extractive=mode in {"FAST", "BALANCED"} and intent in {"fact", "quote"})
+
+
+def rerank_budget(question, requested_mode="AUTO", k=5):
+    import config
+    mode = route_query(question, requested_mode).mode
+    target = {"FAST": config.RERANK_FAST_CANDIDATES,
+              "BALANCED": config.RERANK_BALANCED_CANDIDATES,
+              "DEEP": config.RERANK_CANDIDATES}[mode]
+    return max(int(k), min(config.CANDIDATES, target))

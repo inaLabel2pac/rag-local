@@ -4,6 +4,7 @@ from dataclasses import replace
 import copy
 import threading
 import time
+from contextlib import contextmanager
 
 import config
 from hardware_detector import _memory, _nvidia_gpu
@@ -17,6 +18,21 @@ _CPU_ONLY = set()
 _OWNED = {}
 _LATEST = {}
 _REPORT = ContextVar("adaptive_runtime_report", default=None)
+
+
+@contextmanager
+def _execution_slot():
+    from pipeline_control import current_control
+    control = current_control()
+    while not _LOCK.acquire(timeout=.1):
+        if control:
+            control.check()
+    try:
+        if control:
+            control.check()
+        yield
+    finally:
+        _LOCK.release()
 
 
 def reset_request_report():
@@ -90,10 +106,14 @@ def execute(payload, session=None, path="/api/chat", hardware=None, fixed_model=
         with local_session() as local:
             return execute(payload, local, path, hardware, fixed_model, installed, force_backend)
     if not config.HARDWARE_ADAPTATION:
+        from pipeline_control import current_control
+        if current_control():
+            from cancellable_inference import post_inference
+            return post_inference(config.OLLAMA_URL + path, payload, config.LLM_TIMEOUT, current_control())
         return session.post(config.OLLAMA_URL + path, json=payload, timeout=config.LLM_TIMEOUT)
     started = time.monotonic()
     deadline = started + config.LLM_TIMEOUT
-    with _LOCK:
+    with _execution_slot():
         warnings, attempts, excluded = [], [], set()
         report = {"state": "planning", "attempts": attempts, "warnings": warnings}
         try:
@@ -212,8 +232,13 @@ def execute(payload, session=None, path="/api/chat", hardware=None, fixed_model=
                 attempts.append(attempt_report)
                 report.update({"state": "running", "selected_model": plan.model, "plan": attempt_report.copy()})
                 _record(report)
-                response = session.post(config.OLLAMA_URL + path, json=outgoing,
-                                        timeout=remaining)
+                from pipeline_control import current_control
+                control = current_control()
+                if control:
+                    from cancellable_inference import post_inference
+                    response = post_inference(config.OLLAMA_URL + path, outgoing, remaining, control)
+                else:
+                    response = session.post(config.OLLAMA_URL + path, json=outgoing, timeout=remaining)
                 attempt_report["http_status"] = response.status_code
                 if response.status_code == 200:
                     loaded = _get_models(session, "/api/ps")

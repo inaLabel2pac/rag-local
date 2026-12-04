@@ -76,3 +76,11 @@ Ollama установлена, но сервер не отвечает, поэт
 - Аппаратный адаптер подключён к генерации/JSON/прогреву: AUTO/FIXED модели, RAM guard, ограничение известных GPU-слоёв, bounded GPU→CPU/CPU OOM fallback и выгрузка только ранее использованных процессом моделей. Оценки памяти — эвристика, не гарантия.
 - Добавлены явный CLI калибровки и сохранение CPU/GPU измерений по hardware/driver/runtime/digest/context; API/UI показывают фактическое исполнение без объявления обнаруженного GPU работоспособным.
 - Последний подтверждённый suite: 174 теста; Ollama connection refused, реальные генерация/NLI/GPU/iGPU и целевое оборудование ещё не испытаны. Дополнительные SYCL/OpenVINO/llama.cpp backend не добавлены.
+
+## Доработки 2026-12-04
+
+- Добавлены `context_optimizer.py`, `adaptive_retrieval.py`, `symbolic_verifier.py`, `answer_verification.py`, `pdf_layout.py` и прерываемый HTTP inference. Context/gap/rerank-политики ограничены и имеют диагностические поля; их реальная performance-калибровка отсутствует.
+- Расширен fact store, добавлены базовые доказательные графики/схемы и локальные browser UI state/theme/collections. Браузерная история не хранит исполняемый HTML и не является серверной синхронизацией.
+- PDF pypdf origins/embedded image extraction и asset integrity проверены на синтетических PDF. Точные рамки/табличные области требуют опционального PyMuPDF, отсутствующего в среде; OCR-координаты/PDF.js не добавлены.
+- Final verifier проверяет отображаемые поля и использует NLI при явной локальной конфигурации. Без модели — только символические/структурные проверки и цитаты, не заявление о semantic entailment.
+- Текущий полный прогон: 200 Python-тестов OK и Node UI-store tests OK. Синтаксис/compile/diff-check проходят; реальные Ollama/NLI, PyMuPDF и browser E2E не испытаны.

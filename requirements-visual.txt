@@ -1,0 +1,2 @@
+# Optional enhanced PDF block boxes and table-region extraction; install explicitly.
+PyMuPDF>=1.24

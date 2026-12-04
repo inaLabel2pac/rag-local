@@ -2,6 +2,7 @@
 Читает всё из папки docs/, режет на фрагменты и строит индекс заново."""
 import json
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -16,7 +17,7 @@ import config
 from chunking import chunks_fingerprint, make_chunks
 
 EXTS = set(config.ALLOWED_EXTENSIONS)
-INGEST_PIPELINE_VERSION = 1
+INGEST_PIPELINE_VERSION = 2
 
 _VENDOR_NAMES = ("Cisco", "Huawei", "Juniper", "MikroTik", "Zyxel", "Eltex",
                  "D-Link", "Aruba", "Fortinet", "HPE", "Nokia")
@@ -41,7 +42,8 @@ def extract_technical_metadata(source, pages):
         match.group(1).rstrip(".,;:") for match in _VERSION_RE.finditer(text)))[:12]
     models = list(dict.fromkeys(
         match.group(1).rstrip(".,;:") for match in _MODEL_RE.finditer(text)))[:12]
-    return {"vendors": vendors, "models": models, "versions": versions}
+    from symbolic_verifier import temporal_metadata
+    return {"vendors": vendors, "models": models, "versions": versions, **temporal_metadata(text)}
 
 
 def read_pdf(path):
@@ -247,6 +249,8 @@ def _ingest_signature():
         "ocr_enabled": config.OCR_ENABLED,
         "ocr_lang": config.OCR_LANG,
         "ocr_dpi": config.OCR_DPI,
+        "pdf_layout": config.PDF_LAYOUT_ENABLED,
+        "pdf_layout_backend": importlib.util.find_spec("fitz") is not None,
     }
 
 
@@ -322,6 +326,12 @@ def build_index(progress=print):
                            "text": ch["text"]})
         meta = current_meta
         meta.update({"pages": len(pages), "chunks": len(parts), "technical": technical})
+        if path.suffix.lower() == ".pdf" and config.PDF_LAYOUT_ENABLED:
+            try:
+                from pdf_layout import collect_layout
+                meta["pdf_layout"] = collect_layout(path, config.INDEX_DIR / "assets", current_meta["sha256"])
+            except Exception as error:
+                meta["pdf_layout"] = {"backend": "failed", "error": str(error), "blocks": [], "assets": [], "pages": []}
         documents.append(meta)
         progress(f"[OK] {rel}: {len(pages)} стр., {len(parts)} фрагментов")
 

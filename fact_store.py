@@ -10,7 +10,7 @@ from pathlib import Path
 
 from chunking import chunks_fingerprint, tokenize
 
-EXTRACTOR_VERSION = "parameters-v1"
+EXTRACTOR_VERSION = "knowledge-v2"
 # Case-sensitive SI prefixes: mW and MW must never be treated as equal.
 QUANTITY = re.compile(
     r"(?<![\w.])(?P<value>[+-]?\d+(?:[.,]\d+)?)\s*"
@@ -25,8 +25,44 @@ def corpus_id(documents, chunks):
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+def _records(text):
+    lines = list(re.finditer(r"[^\n]+", text))
+    for line in lines:
+        quote = line.group().strip()
+        if not quote or len(quote) > 4000:
+            continue
+        start = line.start() + len(line.group()) - len(line.group().lstrip())
+        for match in QUANTITY.finditer(quote):
+            yield "parameter", match["value"], match["unit"], quote, start, {}
+        if re.match(r"^(?:[$#>]\s*)?(?:show|display|ping|traceroute|tracert|ipconfig|ifconfig|netsh|ip\s+|interface\s+|configure\s+|sudo\s+)", quote, re.I):
+            yield "command", quote, "", quote, start, {}
+        if re.match(r"^(?:\d+[.)]\s+|шаг\s+\d+\s*[:.)-])", quote, re.I):
+            yield "procedure_step", quote, "", quote, start, {}
+        if re.match(r"^.{2,120}?\s+(?:—|–|-|это)\s+\S", quote):
+            yield "definition", quote, "", quote, start, {}
+        if re.search(r"предупреждение|внимание|запрещ|нельзя", quote, re.I):
+            yield "warning", quote, "", quote, start, {}
+    position = 0
+    while position < len(lines):
+        group = []
+        while position < len(lines) and "|" in lines[position].group():
+            group.append(lines[position])
+            position += 1
+        if len(group) >= 2:
+            rows = [[cell.strip() for cell in line.group().strip().strip("|").split("|")] for line in group]
+            if 1 < len(rows[0]) <= 20 and len(rows) <= 50 and all(len(row) == len(rows[0]) for row in rows):
+                separator = all(re.fullmatch(r":?-{3,}:?", cell) for cell in rows[1])
+                columns = rows[0] if separator else [f"Столбец {i + 1}" for i in range(len(rows[0]))]
+                data = rows[2:] if separator else rows
+                quote = text[group[0].start():group[-1].end()]
+                if data and len(quote) <= 12000:
+                    yield "table", quote, "", quote, group[0].start(), {"columns": columns, "rows": data,
+                                                                         "header_explicit": separator}
+        position += 1
+
+
 def extract_facts(documents, chunks):
-    """Retain literal values, offsets and whole-sentence quotes, without inference."""
+    """Literal knowledge inventory: no commands are executed, no implicit facts inferred."""
     docs = {doc["source"]: doc for doc in documents}
     seen = set()
     for chunk in chunks:
@@ -34,28 +70,24 @@ def extract_facts(documents, chunks):
         doc_hash = doc.get("sha256")
         if not doc_hash:
             continue
-        for sentence in re.finditer(r"[^\n]+", chunk["text"]):
-            quote = sentence.group(0).strip()
-            if not quote or len(quote) > 4000:
+        for kind, value, unit, quote, offset, extra in _records(chunk["text"]):
+            key = (chunk["id"], kind, quote, offset, value, unit)
+            if key in seen:
                 continue
-            offset = sentence.start() + len(sentence.group(0)) - len(sentence.group(0).lstrip())
-            for match in QUANTITY.finditer(quote):
-                key = (chunk["id"], quote, match.start())
-                if key in seen:
-                    continue
-                seen.add(key)
-                identity = json.dumps([doc_hash, *key], ensure_ascii=False)
-                yield {
-                    "id": hashlib.sha256(identity.encode()).hexdigest(),
-                    "document_id": hashlib.sha256(chunk["source"].encode()).hexdigest(),
-                    "document_hash": doc_hash, "source": chunk["source"],
-                    "chunk_id": chunk["id"], "page": chunk["page"],
-                    "section": chunk["section"], "kind": "parameter",
-                    "value": match["value"], "unit": match["unit"], "quote": quote,
-                    "start": offset, "end": offset + len(quote),
-                    "applicability": doc.get("technical", {}),
-                    "source_version": doc_hash, "verification_status": "quote_verified",
-                }
+            seen.add(key)
+            identity = json.dumps([doc_hash, *key], ensure_ascii=False)
+            yield {
+                "id": hashlib.sha256(identity.encode()).hexdigest(),
+                "document_id": hashlib.sha256(chunk["source"].encode()).hexdigest(),
+                "document_hash": doc_hash, "source": chunk["source"],
+                "chunk_id": chunk["id"], "page": chunk["page"],
+                "section": chunk["section"], "kind": kind,
+                "value": value, "unit": unit, "quote": quote,
+                "start": offset, "end": offset + len(quote),
+                "applicability": doc.get("technical", {}),
+                "source_version": doc_hash, "verification_status": "quote_verified",
+                **extra,
+            }
 
 
 class FactStore:
@@ -87,7 +119,8 @@ class FactStore:
         if not tokens:
             return []
         by_id = {chunk["id"]: chunk for chunk in chunks}
-        document_hashes = {doc["source"]: doc.get("sha256") for doc in documents}
+        document_map = {doc["source"]: doc for doc in documents}
+        validated_chunks = {}
         allowed = set(sources or ())
         try:
             with closing(sqlite3.connect(self.path.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
@@ -104,14 +137,12 @@ class FactStore:
                 for (payload,) in rows:
                     fact = json.loads(payload)
                     chunk = by_id.get(fact["chunk_id"])
-                    if (not chunk or chunk["source"] != fact["source"]
-                            or fact["document_hash"] != document_hashes.get(fact["source"])
-                            or fact["page"] != chunk["page"]
-                            or fact["section"] != chunk["section"]
-                            or chunk["text"][fact["start"]:fact["end"]] != fact["quote"]
-                            or (fact["value"], fact["unit"]) not in {
-                                (match["value"], match["unit"]) for match in QUANTITY.finditer(fact["quote"])}
-                            or fact["verification_status"] != "quote_verified"):
+                    if not chunk or fact["source"] not in document_map:
+                        continue
+                    if chunk["id"] not in validated_chunks:
+                        validated_chunks[chunk["id"]] = {record["id"]: record for record in
+                            extract_facts([document_map[chunk["source"]]], [chunk])}
+                    if validated_chunks[chunk["id"]].get(fact["id"]) != fact:
                         continue
                     score = len(tokens & set(tokenize(fact["quote"]))) / len(tokens)
                     if score:

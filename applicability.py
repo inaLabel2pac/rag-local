@@ -6,6 +6,8 @@ def requested_scope(question):
     patterns = {
         "models": r"\b(?:модел[ьи]|model)\s*[:№#-]*\s*([A-Za-zА-Яа-я0-9][A-Za-zА-Яа-я0-9._/-]*\d[A-Za-zА-Яа-я0-9._/-]*)",
         "versions": r"\b(?:верс(?:ия|ии|ию)|version|release|прошивк[аи])\s*[:№#v-]*\s*([A-Za-z]?\d+(?:\.\d+){1,4}(?:\([A-Za-z0-9.]+\))?)",
+        "revisions": r"\bредакци[яи]\s*[:№#-]*\s*([\d.]+)",
+        "as_of": r"(?:по состоянию на|на дату)\s+(\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})",
     }
     return {key: sorted({match.rstrip(".,;:").casefold() for match in re.findall(pattern, str(question), re.I)})
             for key, pattern in patterns.items()}
@@ -16,6 +18,17 @@ def inspect_scope(question, technical):
     conflicts, missing, ambiguous = [], [], []
     for field, requested in request.items():
         if not requested:
+            continue
+        if field == "as_of":
+            from symbolic_verifier import date_tokens
+            dates = set().union(*(date_tokens(value) for value in requested))
+            lower, upper = technical.get("valid_from", []), technical.get("valid_to", [])
+            if len(lower) > 1 or len(upper) > 1:
+                ambiguous.append(field)
+            elif not lower and not upper:
+                missing.append(field)
+            elif any(value.startswith("invalid:") or (lower and value < lower[0]) or (upper and value > upper[0]) for value in dates):
+                conflicts.append(field)
             continue
         values = technical.get(field, []) if isinstance(technical, dict) else []
         available = {str(value).casefold() for value in values} if isinstance(values, list) else set()

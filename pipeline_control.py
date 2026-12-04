@@ -1,6 +1,23 @@
 """Cooperative request cancellation and factual stage events (no invented progress)."""
 import threading
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+_CURRENT = ContextVar("pipeline_control", default=None)
+
+
+def current_control():
+    return _CURRENT.get()
+
+
+@contextmanager
+def use_control(control):
+    token = _CURRENT.set(control)
+    try:
+        yield
+    finally:
+        _CURRENT.reset(token)
 
 
 class PipelineCancelled(Exception):

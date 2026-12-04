@@ -100,6 +100,17 @@ input[type=file]{display:none}.docs{display:grid;gap:0;margin-top:10px;border-to
  .composer{position:fixed;bottom:0;display:flex;gap:9px;width:min(1000px,calc(100vw - 304px));padding:14px 28px 17px;border-top:2px solid var(--navy);background:#eef0ed}.composer textarea{flex:1;min-height:52px;max-height:150px;padding:12px 13px;border:1px solid #7e8988;border-left:4px solid var(--olive);border-radius:0;background:#fff;color:var(--ink);font:14px/1.4 Arial,"Segoe UI",sans-serif;resize:none;box-shadow:none}.composer textarea:focus{outline:2px solid #87917b66;outline-offset:1px}.composer select{align-self:stretch;max-width:130px;padding:6px;border:1px solid #7e8988;background:#fff;color:var(--ink)}.composer button{min-width:152px;background:var(--navy);border-color:#31444b}.composer button:hover{background:#24383f}.spinner{color:var(--muted)}
 @media(max-width:760px){.app{display:block;border:0}.side{position:static;height:auto;border-right:0;border-bottom:3px solid var(--brass)}.main{padding:18px 13px 132px}.composer{width:100%;padding:12px 13px 15px}.hero{display:block}.mode{display:inline-block;margin-top:12px}.msg{padding:13px}.msg:before{margin:-13px -13px 11px}.quiz-head{display:block}.quiz-count{display:inline-block;margin-top:7px}}
 .inspector{position:fixed;right:0;top:0;width:45vw;height:100vh;overflow:auto;padding:16px;background:var(--surface);border-left:3px solid var(--brass);z-index:5}.inspector[hidden]{display:none}.inspector iframe{width:100%;height:65vh;border:1px solid var(--line)}.inspector img{max-width:100%;height:auto}.inspector pre{white-space:pre-wrap;overflow-wrap:anywhere}.evidence-open .app{margin:0 45vw 0 0;grid-template-columns:180px minmax(0,1fr)}.evidence-open .composer{left:180px;right:45vw;width:auto;flex-wrap:wrap}.composer button{min-width:80px}.composer textarea{min-width:120px}.evidence-open .main{padding:18px 14px 180px}@media(max-width:900px){.inspector{width:100vw}.evidence-open .app{margin:0}.evidence-open .composer{left:0;right:0}}
+[data-theme="dark"]{--canvas:#151a20;--surface:#222a32;--surface-2:#29333d;--ink:#edf1f4;--muted:#b7c2cb;--line:#667887;--navy:#172127;--olive:#758765}
+[data-theme="dark"] .main,[data-theme="dark"] .inspector,[data-theme="dark"] .assistant{background:#222a32;color:#edf1f4}
+[data-theme="dark"] .user,[data-theme="dark"] .source,[data-theme="dark"] .composer,[data-theme="dark"] .evidence-table th,[data-theme="dark"] .quiz-question{background:#2c3740;color:#edf1f4}
+[data-theme="dark"] .msg:before,[data-theme="dark"] .direct-answer,[data-theme="dark"] .missing-box{background:#33414c;color:#edf1f4}
+[data-theme="dark"] .source a,[data-theme="dark"] .excerpt,[data-theme="dark"] .hero p,[data-theme="dark"] .answer h3,[data-theme="dark"] .cite{color:#d8e6e9}
+[data-theme="dark"] .warning-box{background:#514735;color:#fff4d8}
+[data-theme="dark"] .quiz-option,[data-theme="dark"] .quiz-explanation{background:#2c3740;color:#edf1f4}
+[data-theme="dark"] .quiz-question.correct,[data-theme="dark"] .quiz-option.is-correct{background:#23443a;color:#edf1f4}
+[data-theme="dark"] .quiz-question.wrong,[data-theme="dark"] .quiz-option.is-wrong{background:#513332;color:#edf1f4}
+[data-theme="dark"] input,[data-theme="dark"] select,[data-theme="dark"] textarea{background:#172127;color:#edf1f4}
+.side input[type="search"],.side select{width:100%;margin:8px 0;padding:7px}.side .card button{margin:3px;padding:6px}.partial-block h2:empty{display:none}
 </style></head><body>
 <div class="app"><aside class="side">
   <div class="identity"><div class="mark">ДМ</div><div><div class="kicker">Локальный контур</div><div class="brand">РАБОТА С ДОКУМЕНТАМИ</div><div class="sub">Информационно-справочный модуль</div></div></div>
@@ -142,21 +153,23 @@ document.addEventListener('click',async event=>{
   const quote=document.createElement('pre');quote.textContent=data.quote;content.append(quote);
   if(!data.original_matches_index){const warning=document.createElement('p');warning.textContent='Оригинал отсутствует, изменён или не имеет хеша в индексе. Выполните переиндексацию.';content.append(warning);return}
   const link=document.createElement('a');link.href=data.original_url;link.target='_blank';link.rel='noopener';link.textContent='Открыть оригинал';content.append(link);
-  if(data.kind==='pdf'){const frame=document.createElement('iframe');frame.title='Оригинальная страница PDF';frame.src=data.original_url+'#page='+Number(data.page||1);content.append(frame)}
-  else if(data.kind==='image'){const image=document.createElement('img');image.alt='Оригинал '+data.source;image.src=data.original_url;content.append(image)}
+   if(data.kind==='pdf'&&!(window.renderEvidenceExtras&&data.page_geometry)){const frame=document.createElement('iframe');frame.title='Оригинальная страница PDF';frame.src=data.original_url+'#page='+Number(data.page||1);content.append(frame)}
+   else if(data.kind==='image'){const image=document.createElement('img');image.alt='Оригинал '+data.source;image.src=data.original_url;content.append(image)}
+   if(window.renderEvidenceExtras)window.renderEvidenceExtras(content,data,hit.id,message._evidenceResult.index_snapshot||'');
  }catch(error){content.textContent=error.message}
 });
 async function streamAsk(body){
  const request_id=crypto.randomUUID(),controller=new AbortController();
  activeStream={request_id,controller};$('#cancel').disabled=false;
- const labels={analysis:'Анализ запроса',retrieval:'Поиск оснований',extractive_verification:'Проверка точной цитаты',retrieval_escalation:'Расширенный поиск',evidence_extraction:'Извлечение доказательств',composition_verification:'Построение и проверка ответа',visualization:'Подготовка представления',complete:'Завершение',learning_plan:'Подготовка учебного плана',quiz:'Подготовка теста',generation:'Генерация'};
+  const labels={analysis:'Анализ запроса',retrieval:'Поиск оснований',extractive_verification:'Проверка точной цитаты',retrieval_escalation:'Расширенный поиск',evidence_extraction:'Извлечение доказательств',composition_verification:'Построение и проверка ответа',visualization:'Подготовка представления',complete:'Завершение',learning_plan:'Подготовка учебного плана',quiz:'Подготовка теста',generation:'Генерация'};
+ Object.assign(labels,{retrieval_missing_evidence:'Поиск недостающих оснований',evidence_reverification:'Повторная проверка',answer_assembled:'Ответ собран',display_verification:'Проверка отображаемых утверждений'});
  try{
   const response=await fetch('/api/ask/stream',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...body,request_id}),signal:controller.signal});
   if(!response.ok){const error=await response.json();throw new Error(error.error||`HTTP ${response.status}`)}
   const reader=response.body.getReader(),decoder=new TextDecoder();let buffer='',result=null;
-   function consume(line){if(!line.trim())return;const event=JSON.parse(line);if(event.type==='stage'){const spinners=document.querySelectorAll('.spinner');if(spinners.length)spinners[spinners.length-1].textContent=labels[event.stage]||event.stage}else if(event.type==='result'){result=event.result;if(result.runtime)showHardware(result.runtime);const spinners=document.querySelectorAll('.spinner');if(spinners.length)spinners[spinners.length-1].closest('.msg')._evidenceResult=result}else if(event.type==='error'||event.type==='cancelled'){throw new Error(event.error)}}
+   function consume(line){if(!line.trim())return;const event=JSON.parse(line);if(event.type==='stage'){const spinners=document.querySelectorAll('.spinner');if(spinners.length)spinners[spinners.length-1].textContent=labels[event.stage]||event.stage}else if(event.type==='block'){const spinners=document.querySelectorAll('.spinner');if(spinners.length){const block=document.createElement('div');block.className='partial-block';block.innerHTML=event.html;spinners[spinners.length-1].before(block)}}else if(event.type==='result'){result=event.result;if(result.runtime)showHardware(result.runtime);const spinners=document.querySelectorAll('.spinner');if(spinners.length)spinners[spinners.length-1].closest('.msg')._evidenceResult=result}else if(event.type==='error'||event.type==='cancelled'){throw new Error(event.error)}}
   try{while(true){const {done,value}=await reader.read();buffer+=decoder.decode(value,{stream:!done});let split;while((split=buffer.indexOf('\n'))>=0){consume(buffer.slice(0,split));buffer=buffer.slice(split+1)}if(done)break}consume(buffer)}finally{reader.releaseLock()}
-  if(!result)throw new Error('Поток завершился без проверенного результата');return result;
+   if(!result)throw new Error('Поток завершился без проверенного результата');document.dispatchEvent(new CustomEvent('rag:answer',{detail:{request:body,result}}));return result;
  }catch(error){if(error.name==='AbortError')throw new Error('Запрос отменён');throw error}
  finally{activeStream=null;$('#cancel').disabled=true}
 }
@@ -169,7 +182,7 @@ $('#files').addEventListener('change',async e=>{const files=[...e.target.files];
 $('#reindex').onclick=async()=>{const b=$('#reindex');b.disabled=true;b.textContent='Формирование индекса…';try{await api('/api/reindex',{});await loadStatus()}catch(e){alert(e.message)}finally{b.disabled=false;b.textContent='Обновить индекс'}};
  async function send(){const q=$('#question').value.trim();if(!q)return;const sources=selectedSources();if(!sources.length){alert('Выберите хотя бы один документ слева');return}const b=$('#send');b.disabled=true;$('#question').value='';addMsg('user',esc(q));const wait=addMsg('assistant','<span class="spinner">Выполняется поиск, проверка оснований и формирование материала…</span>');try{const prior=history.slice(-6);const res=await api('/api/ask',{question:q,history:prior,sources,mode:$('#queryMode').value});const rendered=res.quiz?renderQuiz(res.quiz):(res.visual_html|| (res.structured?structuredHTML(res.structured):fmt(res.answer)));const used=new Set(res.used_source_ids||[]);const visible=res.hits.map((h,i)=>({h,i:i+1})).filter(x=>!used.size||used.has(x.i));let src='';if(visible.length){src='<details class="sources"><summary>Документальные основания</summary><div class="sources-body">'+visible.map(({h,i})=>{const m=h.meta,href='/doc/'+encodeURIComponent(m.source);return `<div class="source"><a target="_blank" href="${href}${m.source.toLowerCase().endsWith('.pdf')?'#page='+m.page:''}">[${i}] ${esc(m.source)}</a>${m.page?' · стр. '+m.page:''}${m.section?' · '+esc(m.section):''}<div class="excerpt">${esc(h.text.slice(0,380))}</div></div>`}).join('')+'</div></details>'}const notice=res.notice?`<div class="warning-box">${esc(res.notice)}</div>`:'';wait.innerHTML=`<div class="answer">${rendered}</div>${notice}${src}<div class="meta">Режим ${esc(res.query_plan?.mode||'—')} · поиск ${(res.t_retrieve*1000).toFixed(0)} мс · формирование ${(res.t_llm).toFixed(1)} с</div>`;history.push({role:'user',content:q},{role:'assistant',content:res.answer})}catch(e){wait.innerHTML=`<span style="color:var(--danger)">${esc(e.message)}</span>`}finally{b.disabled=false;wait.scrollIntoView({behavior:'smooth',block:'end'})}}
 $('#quizQuick').onclick=()=>{$('#question').value='Создай тест из 8 вопросов по выбранным материалам';$('#question').focus()};$('#send').onclick=send;$('#question').addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();send()}});loadStatus();
-</script></body></html>"""
+</script><script src="/static/ui_store.js" defer></script><script src="/static/ui.js" defer></script></body></html>"""
 
 
 def _documents():
@@ -243,7 +256,9 @@ class Handler(BaseHTTPRequestHandler):
         u = urllib.parse.urlparse(self.path)
         if u.path == "/":
             return self._send(200, PAGE.encode("utf-8"))
-        if u.path == "/api/evidence":
+        if u.path in {"/static/ui.js", "/static/ui_store.js"}:
+            return self._send(200, (Path(__file__).parent / "static" / u.path.rsplit("/", 1)[-1]).read_bytes(), "application/javascript; charset=utf-8")
+        if u.path in {"/api/evidence", "/api/evidence/page", "/api/evidence/asset"}:
             from evidence_inspector import inspect_evidence
             query = urllib.parse.parse_qs(u.query)
             with STATE_LOCK:
@@ -253,8 +268,28 @@ class Handler(BaseHTTPRequestHandler):
             if query.get("snapshot", [""])[0] != searcher._corpus_cache_id:
                 return self._json(409, {"error": "Индекс изменён: повторите запрос"})
             try:
-                return self._json(200, inspect_evidence(searcher, query.get("id", [""])[0], config.DOCS_DIR))
-            except (OSError, ValueError) as error:
+                evidence = inspect_evidence(searcher, query.get("id", [""])[0], config.DOCS_DIR)
+                if u.path == "/api/evidence":
+                    return self._json(200, evidence)
+                if not evidence["original_matches_index"]:
+                    return self._json(409, {"error": "Оригинал изменён или отсутствует"})
+                if u.path.endswith("/page"):
+                    if evidence["kind"] != "pdf":
+                        raise ValueError("Не PDF-документ")
+                    from pdf_layout import render_page
+                    return self._send(200, render_page(config.DOCS_DIR / evidence["source"], evidence["page"]), "image/png")
+                identifier = query.get("asset", [""])[0]
+                asset = next((value for value in evidence["assets"] if value["id"] == identifier), None)
+                if not asset:
+                    raise ValueError("Ресурс не принадлежит основанию")
+                root = (config.INDEX_DIR / "assets").resolve()
+                path = (root / asset["path"]).resolve()
+                from check_offline import sha256_file
+                if (root not in path.parents or path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}
+                        or path.stat().st_size > 50 * 1024 * 1024 or sha256_file(path) != asset["sha256"]):
+                    raise ValueError("Нарушена целостность ресурса")
+                return self._send(200, path.read_bytes(), mimetypes.guess_type(path.name)[0] or "image/png")
+            except (OSError, ValueError, RuntimeError) as error:
                 return self._json(400, {"error": str(error)})
         if u.path == "/api/status":
             from reranker import reranker_cache_info
@@ -399,7 +434,11 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{8,80}", request_id):
             raise ValueError("Некорректный request_id")
 
+        first_verified = [None]
+
         def emit(event):
+            if event.get("type") == "block" and first_verified[0] is None:
+                first_verified[0] = event.get("elapsed_ms")
             try:
                 self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
                 self.wfile.flush()
@@ -423,7 +462,8 @@ class Handler(BaseHTTPRequestHandler):
             result = ask(searcher, question, history, sources, mode.upper(), control=control)
             result["index_snapshot"] = getattr(searcher, "_corpus_cache_id", "")
             control.check()
-            result["first_verified_block_ms"] = round((time.monotonic() - control.started) * 1000, 3)
+            result["first_verified_block_ms"] = (first_verified[0] if first_verified[0] is not None else
+                                                  round((time.monotonic() - control.started) * 1000, 3))
             emit({"type": "result", "result": result})
         except Exception as error:
             try:

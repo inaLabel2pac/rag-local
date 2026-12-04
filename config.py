@@ -69,6 +69,8 @@ RERANK_CACHE_DIR = BASE / "models" / "fastembed"
 RERANK_THREADS = 6
 RERANK_MAX_CHARS = 1800
 RERANK_SCORE_CACHE_SIZE = 512  # число пар «вопрос–passage»; 0 отключает хранение
+RERANK_FAST_CANDIDATES = 3
+RERANK_BALANCED_CANDIDATES = 8
 
 # Hybrid использует небольшую мультиязычную embedding-модель через локальную Ollama.
 # Для установки: ollama pull embeddinggemma
@@ -111,6 +113,13 @@ EVIDENCE_NUM_CTX = 8192
 EVIDENCE_NUM_PREDICT = 2000
 JSON_RETRY_ATTEMPTS = 2
 JSON_RETRY_EXTRA_TOKENS = 600
+CONTEXT_OPTIMIZER_ENABLED = True
+CONTEXT_TOKENIZER_DIR = ""  # явно подготовленный локальный tokenizer; иначе UTF-8 upper bound
+CONTEXT_SAFETY_TOKENS = 128
+CONTEXT_MIN_OUTPUT_TOKENS = 256
+ADAPTIVE_RETRIEVAL_MAX_ROUNDS = 1
+ADAPTIVE_RETRIEVAL_SECONDS = 20
+ADAPTIVE_RETRIEVAL_MAX_QUERIES = 2
 OVERVIEW_CONTEXT_CHUNKS = 14
 OVERVIEW_MAX_SOURCES = 2
 
@@ -139,6 +148,7 @@ OCR_ENABLED = True
 OCR_LANG = "rus+eng"
 OCR_DPI = 200
 OCR_TIMEOUT = 180
+PDF_LAYOUT_ENABLED = True
 
 # Веб-интерфейс слушает только этот компьютер
 WEB_HOST = "127.0.0.1"
